@@ -1,10 +1,10 @@
 -- ============================================================
 -- RIEL PRIVATE: OFFICIALLY RESTORED WINDUI ARCHITECTURE (MONTH 10)
--- Version: 1.33
+-- Version: 1.34
 -- 100% Pure Lua 5.1 & Delta Executor Android Compatibility
 -- ============================================================
 
-local RIEL_VERSION = "1.33"
+local RIEL_VERSION = "1.34"
 
 print("==================================================")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Initializing Script on Delta Executor...")
@@ -1872,6 +1872,7 @@ local vdESPState = {
     findFloorYBelow = nil,
     findFurthestSafeGround = nil,
     computeGenUndergroundPoint = nil,
+    buildMapRayParams = nil,
     bigJumpTimestamps = {},
     lastServerAnchorTick = 0,
     lastACAnchorTick = 0,
@@ -3153,11 +3154,16 @@ pcall(function()
         end)
     end
 
-    vdESPState.findFloorYBelow = function(x, yStart, z, extraExclude)
+    vdESPState.buildMapRayParams = function(extraExclude)
         local rp = RaycastParams.new()
         rp.FilterType = Enum.RaycastFilterType.Exclude
         rp.FilterDescendantsInstances = buildExcludeList(extraExclude)
         rp.IgnoreWater = true
+        return rp
+    end
+
+    vdESPState.findFloorYBelow = function(x, yStart, z, extraExclude)
+        local rp = vdESPState.buildMapRayParams(extraExclude)
 
         local curOrigin = Vector3.new(x, yStart + 3, z)
         for _ = 1, 4 do
@@ -9575,24 +9581,6 @@ pcall(function()
     local lastCacheRefreshAt = 0
     local cachedCharRef = nil
 
-    local function buildMapRayParams()
-        local exclude = {}
-        local lobby = workspace:FindFirstChild("Lobby")
-        if lobby then table.insert(exclude, lobby) end
-        local cam = workspace.CurrentCamera
-        if cam then table.insert(exclude, cam) end
-        for _, p in ipairs(Players:GetPlayers()) do
-            if p.Character then
-                table.insert(exclude, p.Character)
-            end
-        end
-        local rp = RaycastParams.new()
-        rp.FilterType = Enum.RaycastFilterType.Exclude
-        rp.FilterDescendantsInstances = exclude
-        rp.IgnoreWater = true
-        return rp
-    end
-
     local function getCachedUndergroundDepth()
         return math.clamp(math.max(tonumber(ghostDepthOffset) or 7.0, 5.2), 5.2, 10.0)
     end
@@ -9607,7 +9595,7 @@ pcall(function()
     end
 
     local function refreshSafeNodeCache(refPos)
-        local rp = buildMapRayParams()
+        local rp = vdESPState.buildMapRayParams(nil)
         local anchors = {}
         local minY, maxY = math.huge, -math.huge
 
@@ -9964,7 +9952,7 @@ pcall(function()
             return nil
         end
 
-        local rp = buildMapRayParams()
+        local rp = vdESPState.buildMapRayParams(myChar)
         -- Ensure starting cleanly on the surface with solid collisions enabled
         local curP = myHrp.Position
         local initFY = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(curP.X, curP.Y + 8.0, curP.Z, myChar)
@@ -13048,172 +13036,193 @@ pcall(function()
             end
 
             task.spawn(function()
-                local c = player.Character
-                local hrp = c and c:FindFirstChild("HumanoidRootPart")
-                local hum = c and c:FindFirstChildOfClass("Humanoid")
-                if not c or not hrp or not hum or hum.Health <= 0 then
-                    WindUI:Notify({ Title = "Burst Test", Content = "No active character!", Duration = 2 })
-                    burstTestRunning = false
-                    return
-                end
+                local okRun, errRun = pcall(function()
+                    local c = player.Character
+                    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+                    local hum = c and c:FindFirstChildOfClass("Humanoid")
+                    if not c or not hrp or not hum or hum.Health <= 0 then
+                        WindUI:Notify({ Title = "Burst Test", Content = "No active character!", Duration = 2 })
+                        burstTestRunning = false
+                        return
+                    end
 
-                local function isBurstStop()
-                    return (not burstTestRunning) or (mySess ~= burstTestSession) or (not scriptRunning) or (c ~= player.Character) or (not hrp.Parent) or (hum.Health <= 0)
-                end
+                    local function isBurstStop()
+                        return (not burstTestRunning) or (mySess ~= burstTestSession) or (not scriptRunning) or (c ~= player.Character) or (not hrp.Parent) or (hum.Health <= 0)
+                    end
 
-                local delayMap = {
-                    ["100 ms"] = { 100 },
-                    ["300 ms"] = { 300 },
-                    ["500 ms"] = { 500 },
-                    ["1000 ms"] = { 1000 },
-                    ["2000 ms"] = { 2000 },
-                    ["All Delays (Sweep)"] = { 100, 300, 500, 1000, 2000 }
-                }
-                local delays = delayMap[burstDelayChoice] or { 100, 300, 500, 1000, 2000 }
-                local useUnderground = (burstTestPlane == "Underground (Depth Slider)")
-                local depth = math.clamp(tonumber(vdESPState.testUndergroundDepth) or 7.0, 3.0, 12.0)
+                    local delayMap = {
+                        ["100 ms"] = { 100 },
+                        ["300 ms"] = { 300 },
+                        ["500 ms"] = { 500 },
+                        ["1000 ms"] = { 1000 },
+                        ["2000 ms"] = { 2000 },
+                        ["All Delays (Sweep)"] = { 100, 300, 500, 1000, 2000 }
+                    }
+                    local delays = delayMap[burstDelayChoice] or { 100, 300, 500, 1000, 2000 }
+                    local useUnderground = (burstTestPlane == "Underground (Depth Slider)")
+                    local depth = math.clamp(tonumber(vdESPState.testUndergroundDepth) or 7.0, 3.0, 12.0)
 
-                -- Find clearest open 160-stud horizontal direction over map floor so walls/void don't taint results
-                local originPos = hrp.Position
-                local originCF = hrp.CFrame
-                local rpTest = buildMapRayParams()
-                local bestDir, bestClear = Vector3.new(0, 0, -1), -1
-                for idx = 0, 7 do
-                    local ang = idx * (math.pi / 4)
-                    local d = Vector3.new(math.cos(ang), 0, math.sin(ang))
-                    local maxFloorReach = 0
-                    for stepProbe = 20, 160, 20 do
-                        local px, pz = originPos.X + d.X * stepProbe, originPos.Z + d.Z * stepProbe
-                        local fy = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(px, originPos.Y + 12, pz, c)
-                        local wallHit = workspace:Raycast(originPos + Vector3.new(0, 0.5, 0), d * stepProbe, rpTest)
-                        if not fy or (not useUnderground and wallHit and wallHit.Instance and wallHit.Instance.CanCollide) then
-                            break
+                    vdESPState.testLabStatus = "BURST SCANNING..."
+                    WindUI:Notify({
+                        Title = "Burst Test Started",
+                        Content = string.format("%s | %s | %s", tostring(burstDelayChoice), tostring(burstTestMode), tostring(burstTestPlane)),
+                        Duration = 2
+                    })
+
+                    -- Find clearest open 160-stud horizontal direction over map floor so walls/void don't taint results
+                    local originPos = hrp.Position
+                    local originCF = hrp.CFrame
+                    local rpTest = vdESPState.buildMapRayParams and vdESPState.buildMapRayParams(c)
+                    local bestDir, bestClear = Vector3.new(0, 0, -1), -1
+                    for idx = 0, 7 do
+                        local ang = idx * (math.pi / 4)
+                        local d = Vector3.new(math.cos(ang), 0, math.sin(ang))
+                        local maxFloorReach = 0
+                        for stepProbe = 20, 160, 20 do
+                            local px, pz = originPos.X + d.X * stepProbe, originPos.Z + d.Z * stepProbe
+                            local fy = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(px, originPos.Y + 12, pz, c)
+                            local wallHit = rpTest and workspace:Raycast(originPos + Vector3.new(0, 0.5, 0), d * stepProbe, rpTest) or nil
+                            if not fy or (not useUnderground and wallHit and wallHit.Instance and wallHit.Instance.CanCollide) then
+                                break
+                            end
+                            maxFloorReach = stepProbe
                         end
-                        maxFloorReach = stepProbe
-                    end
-                    if maxFloorReach > bestClear then
-                        bestClear = maxFloorReach
-                        bestDir = d
-                    end
-                end
-
-                vdESPState.transitMonitoringAnchor = true
-                if vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, true) end
-                setPartsNoCollide(c, useUnderground)
-
-                local summaryParts = {}
-                local escalateSteps = { 15, 20, 25, 30, 40, 55, 75, 100, 130 }
-
-                for _, delayMs in ipairs(delays) do
-                    if isBurstStop() then break end
-
-                    -- Return gently & wait until previous server anchor cools off before probing this delay
-                    local waitUnlockStart = tick()
-                    while (hrp.Anchored or c:GetAttribute("AC_ServerAnchor") ~= nil) and (tick() - waitUnlockStart) < 4.5 and not isBurstStop() do
-                        vdESPState.testLabStatus = string.format("WAIT COOLDOWN (%dms)", delayMs)
-                        task.wait(0.2)
+                        if maxFloorReach > bestClear then
+                            bestClear = maxFloorReach
+                            bestDir = d
+                        end
                     end
 
-                    local seqSteps = {}
-                    if burstTestMode == "Fixed Step Chain (Use Slider)" then
-                        for k = 1, 8 do seqSteps[k] = math.clamp(burstTestStep or 25, 10, 150) end
-                    else
-                        for k, sv in ipairs(escalateSteps) do seqSteps[k] = sv end
-                    end
+                    vdESPState.transitMonitoringAnchor = true
+                    if vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, true) end
+                    setPartsNoCollide(c, useUnderground)
 
-                    local basePos = hrp.Position
-                    local baseFloor = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(basePos.X, basePos.Y + 6, basePos.Z, c)) or (basePos.Y - 3.0)
-                    local maxSafeStep = 0
-                    local cumDist = 0
-                    local stopReason = "COMPLETE"
-                    local stepVecDir = bestDir
+                    local summaryParts = {}
+                    local escalateSteps = { 15, 20, 25, 30, 40, 55, 75, 100, 130 }
 
-                    for hopIdx, stepSize in ipairs(seqSteps) do
+                    for _, delayMs in ipairs(delays) do
                         if isBurstStop() then break end
-                        vdESPState.testLabStatus = string.format("BURST %dms #%d (%dst)", delayMs, hopIdx, stepSize)
 
-                        local curP = hrp.Position
-                        local nextDistFromBase = cumDist + stepSize
-                        -- Reverse along bestDir if moving >130 studs so we stay well inside map floor bounds
-                        local candX = curP.X + stepVecDir.X * stepSize
-                        local candZ = curP.Z + stepVecDir.Z * stepSize
-                        local fy = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(candX, curP.Y + 12, candZ, c)
-                        if not fy then
-                            stepVecDir = -stepVecDir
-                            candX = curP.X + stepVecDir.X * stepSize
-                            candZ = curP.Z + stepVecDir.Z * stepSize
-                            fy = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(candX, curP.Y + 12, candZ, c)) or baseFloor
+                        -- Wait calmly if an earlier server anchor is still active
+                        local waitUnlockStart = tick()
+                        while (hrp.Anchored or c:GetAttribute("AC_ServerAnchor") ~= nil) and (tick() - waitUnlockStart) < 5.0 and not isBurstStop() do
+                            vdESPState.testLabStatus = string.format("WAIT COOLDOWN (%dms)", delayMs)
+                            task.wait(0.2)
                         end
 
-                        local targetY = useUnderground and (fy - depth) or (fy + 3.0)
-                        local targetP = Vector3.new(candX, targetY, candZ)
-                        hrp.AssemblyLinearVelocity = Vector3.zero
-                        hrp.AssemblyAngularVelocity = Vector3.zero
-                        hrp.CFrame = CFrame.new(targetP)
+                        if hrp.Anchored or c:GetAttribute("AC_ServerAnchor") ~= nil then
+                            local lockedStr = string.format("%dms:LOCKED(wait cooldown)", delayMs)
+                            table.insert(summaryParts, lockedStr)
+                            vdESPState.testBurstReport = table.concat(summaryParts, " | ")
+                            print("[TEST-LAB BURST] " .. lockedStr)
+                        else
+                            local seqSteps = {}
+                            if burstTestMode == "Fixed Step Chain (Use Slider)" then
+                                for k = 1, 8 do seqSteps[k] = math.clamp(burstTestStep or 25, 10, 150) end
+                            else
+                                for k, sv in ipairs(escalateSteps) do seqSteps[k] = sv end
+                            end
 
-                        -- Observe at least max(delayMs, 220ms) to reliably catch server rollback / AC_ServerAnchor
-                        local waitSec = math.max(delayMs / 1000, 0.22)
-                        local wEnd = tick() + waitSec
-                        local hopFailed = false
-                        while tick() < wEnd and not isBurstStop() do
-                            RunService.Heartbeat:Wait()
-                            if hrp.Anchored or c:GetAttribute("AC_ServerAnchor") ~= nil then
-                                stopReason = "ANCHOR@" .. tostring(stepSize)
-                                hopFailed = true
-                                break
-                            end
-                            local act = hrp.Position
-                            if Vector3.new(act.X - targetP.X, 0, act.Z - targetP.Z).Magnitude > 9.5 then
-                                vdESPState.testRollbackCount = (vdESPState.testRollbackCount or 0) + 1
-                                stopReason = "RB@" .. tostring(stepSize)
-                                hopFailed = true
-                                break
-                            end
-                            if math.abs(act.Y - targetP.Y) > 0.25 then
+                            local basePos = hrp.Position
+                            local baseFloor = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(basePos.X, basePos.Y + 8, basePos.Z, c)) or (basePos.Y - 3.0)
+                            local maxSafeStep = 0
+                            local cumDist = 0
+                            local stopReason = "COMPLETE"
+                            local stepVecDir = bestDir
+
+                            for hopIdx, stepSize in ipairs(seqSteps) do
+                                if isBurstStop() then break end
+                                vdESPState.testLabStatus = string.format("BURST %dms #%d (%dst)", delayMs, hopIdx, stepSize)
+
+                                local curP = hrp.Position
+                                local nextDistFromBase = cumDist + stepSize
+                                local probeY = math.max(baseFloor + 12.0, curP.Y + depth + 12.0)
+                                local candX = curP.X + stepVecDir.X * stepSize
+                                local candZ = curP.Z + stepVecDir.Z * stepSize
+                                local fy = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(candX, probeY, candZ, c)
+                                if not fy then
+                                    stepVecDir = -stepVecDir
+                                    candX = curP.X + stepVecDir.X * stepSize
+                                    candZ = curP.Z + stepVecDir.Z * stepSize
+                                    fy = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(candX, probeY, candZ, c)) or baseFloor
+                                end
+
+                                local targetY = useUnderground and (fy - depth) or (fy + 3.0)
+                                local targetP = Vector3.new(candX, targetY, candZ)
                                 hrp.AssemblyLinearVelocity = Vector3.zero
-                                hrp.CFrame = CFrame.new(act.X, targetP.Y, act.Z)
+                                hrp.AssemblyAngularVelocity = Vector3.zero
+                                hrp.CFrame = CFrame.new(targetP)
+
+                                -- Observe at least max(delayMs, 220ms) to reliably catch server rollback / AC_ServerAnchor
+                                local waitSec = math.max(delayMs / 1000, 0.22)
+                                local wEnd = tick() + waitSec
+                                local hopFailed = false
+                                while tick() < wEnd and not isBurstStop() do
+                                    RunService.Heartbeat:Wait()
+                                    if hrp.Anchored or c:GetAttribute("AC_ServerAnchor") ~= nil then
+                                        stopReason = "ANCHOR@" .. tostring(stepSize)
+                                        hopFailed = true
+                                        break
+                                    end
+                                    local act = hrp.Position
+                                    if Vector3.new(act.X - targetP.X, 0, act.Z - targetP.Z).Magnitude > 9.5 then
+                                        vdESPState.testRollbackCount = (vdESPState.testRollbackCount or 0) + 1
+                                        stopReason = "RB@" .. tostring(stepSize)
+                                        hopFailed = true
+                                        break
+                                    end
+                                    if math.abs(act.Y - targetP.Y) > 0.25 then
+                                        hrp.AssemblyLinearVelocity = Vector3.zero
+                                        hrp.CFrame = CFrame.new(act.X, targetP.Y, act.Z)
+                                    end
+                                end
+
+                                if hopFailed then
+                                    break
+                                end
+                                if stepSize > maxSafeStep then
+                                    maxSafeStep = stepSize
+                                end
+                                cumDist = nextDistFromBase
                             end
+
+                            local effSpeed = (delayMs > 0) and (maxSafeStep / (delayMs / 1000)) or 0
+                            local rowStr = string.format("%dms:Step=%d Tot=%d (~%.0f/s %s)", delayMs, maxSafeStep, cumDist, effSpeed, stopReason)
+                            table.insert(summaryParts, rowStr)
+                            vdESPState.testBurstReport = table.concat(summaryParts, " | ")
+                            print("[TEST-LAB BURST] " .. rowStr .. string.format(" | Plane=%s Depth=%.1f", burstTestPlane, depth))
                         end
 
-                        if hopFailed then
-                            break
+                        if #delays > 1 then
+                            task.wait(2.0)
                         end
-                        if stepSize > maxSafeStep then
-                            maxSafeStep = stepSize
-                        end
-                        cumDist = nextDistFromBase
                     end
 
-                    local effSpeed = (delayMs > 0) and (maxSafeStep / (delayMs / 1000)) or 0
-                    local rowStr = string.format("%dms:Step=%d Tot=%d (~%.0f/s %s)", delayMs, maxSafeStep, cumDist, effSpeed, stopReason)
-                    table.insert(summaryParts, rowStr)
+                    local finalReport = table.concat(summaryParts, "\n")
                     vdESPState.testBurstReport = table.concat(summaryParts, " | ")
-                    print("[TEST-LAB BURST] " .. rowStr .. string.format(" | Plane=%s Depth=%.1f", burstTestPlane, depth))
+                    vdESPState.testLabStatus = "BURST DONE"
+                    WindUI:Notify({ Title = "Burst Matrix Result", Content = (#summaryParts > 0) and finalReport or "Cancelled", Duration = 8 })
 
-                    if #delays > 1 then
-                        -- Cool down 2.0s cleanly between sweep delays
-                        task.wait(2.0)
+                    if not hrp.Anchored and useUnderground then
+                        local finFY = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(hrp.Position.X, math.max(hrp.Position.Y + depth + 12, hrp.Position.Y + 12), hrp.Position.Z, c)
+                        if finFY and hrp.Position.Y < (finFY - 0.5) then
+                            hrp.CFrame = CFrame.new(hrp.Position.X, finFY + 3.2, hrp.Position.Z)
+                        end
+                    elseif not hrp.Anchored and originCF then
+                        setPartsNoCollide(c, false)
                     end
-                end
-
-                local finalReport = table.concat(summaryParts, "\n")
-                vdESPState.testBurstReport = table.concat(summaryParts, " | ")
-                vdESPState.testLabStatus = "BURST DONE"
-                WindUI:Notify({ Title = "Burst Matrix Result", Content = (#summaryParts > 0) and finalReport or "Cancelled", Duration = 8 })
-
-                if not hrp.Anchored and useUnderground then
-                    local finFY = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(hrp.Position.X, hrp.Position.Y + 12, hrp.Position.Z, c)
-                    if finFY and hrp.Position.Y < (finFY - 0.5) then
-                        hrp.CFrame = CFrame.new(hrp.Position.X, finFY + 3.2, hrp.Position.Z)
-                    end
-                elseif not hrp.Anchored and originCF then
-                    -- Stay nearby cleanly or keep collisions restored
+                    vdESPState.transitMonitoringAnchor = false
                     setPartsNoCollide(c, false)
+                    if vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, false) end
+                    burstTestRunning = false
+                end)
+                if not okRun then
+                    vdESPState.transitMonitoringAnchor = false
+                    vdESPState.testLabStatus = "BURST ERROR"
+                    burstTestRunning = false
+                    print("[TEST-LAB BURST ERROR] " .. tostring(errRun))
+                    WindUI:Notify({ Title = "Burst Test Error", Content = tostring(errRun), Duration = 5 })
                 end
-                vdESPState.transitMonitoringAnchor = false
-                setPartsNoCollide(c, false)
-                if vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, false) end
-                burstTestRunning = false
             end)
         end
     })
