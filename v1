@@ -1,10 +1,10 @@
 -- ============================================================
 -- RIEL PRIVATE: OFFICIALLY RESTORED WINDUI ARCHITECTURE (MONTH 10)
--- Version: 1.32
+-- Version: 1.33
 -- 100% Pure Lua 5.1 & Delta Executor Android Compatibility
 -- ============================================================
 
-local RIEL_VERSION = "1.32"
+local RIEL_VERSION = "1.33"
 
 print("==================================================")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Initializing Script on Delta Executor...")
@@ -1837,6 +1837,11 @@ local vdESPState = {
     lastAppliedEXRole = nil,
     autoFleeEnabled = false,
     autoFleeDistance = 100,
+    autoFleeMode = "Underground In-Place (D12/S17)",
+    autoFleeSinkDepth = 12.0,
+    autoFleeSinkSpeed = 17.0,
+    autoFleeSurfaceSpeed = 15.0,
+    autoFleeSurfaceDelayMs = 30,
     autoFleeSession = 0,
     autoFleePauseUntil = 0,
     autoFleeBlocking = false,
@@ -1882,7 +1887,8 @@ local vdESPState = {
     testACAnchorCount = 0,
     testRollbackCount = 0,
     testHUDEnabled = false,
-    testLabStatus = "IDLE"
+    testLabStatus = "IDLE",
+    testBurstReport = "None"
 }
 
 do
@@ -9772,12 +9778,34 @@ pcall(function()
 
     local fleePendingGlide = false
 
+    local function waitRepairUnlock(myChar, myHrp)
+        local exited = cancelActiveRepairImmediately(myChar, true)
+        if exited then
+            local unlockDeadline = tick() + 0.18
+            while tick() < unlockDeadline do
+                local stillTagged = myHrp and CollectionService and CollectionService:HasTag(myHrp, "doing action")
+                local stillAttr = myChar and (myChar:GetAttribute("isRepairing") == true)
+                if not stillTagged and not stillAttr then
+                    break
+                end
+                task.wait(0.02)
+            end
+            cancelActiveRepairImmediately(myChar, true)
+            task.wait(0.04)
+        end
+    end
+
     local function buryLocallyOnDangerFrame(myChar, myHrp, kHrp)
         local wasRepairing = cancelActiveRepairImmediately(myChar, false)
         vdESPState.autoFleeBlocking = true
         vdESPState.autoFleePauseUntil = tick() + 1.5
         ghostEXHoldPos = nil
         fleePendingGlide = true
+
+        -- Mode 1 (In-Place D12/S17) & Mode 2 (Surface Smart) let worker cleanly unlock repair first without sudden jumps
+        if (vdESPState.autoFleeMode or "Underground In-Place (D12/S17)") ~= "Underground Map Transit" then
+            return
+        end
 
         local curPos = myHrp.Position
         local localFloorY = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(curPos.X, curPos.Y + 4, curPos.Z, nil)) or (curPos.Y - 3.0)
@@ -9820,6 +9848,306 @@ pcall(function()
                 myHrp.CFrame = CFrame.new(curPos.X, buriedY, curPos.Z)
             end
         end
+    end
+
+    local function runInPlaceUndergroundFlee(myChar, myHrp, targetDist, isFleeValid)
+        local standPos = myHrp.Position
+        local standX, standZ = standPos.X, standPos.Z
+        local floorY = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(standX, standPos.Y + 4.5, standZ, nil)) or (standPos.Y - 3.0)
+        fleeGroundY = floorY
+
+        local sinkDepth = math.clamp(tonumber(vdESPState.autoFleeSinkDepth) or 12.0, 5.0, 16.0)
+        local sinkSpeed = math.clamp(tonumber(vdESPState.autoFleeSinkSpeed) or 17.0, 5.0, 60.0)
+        local targetY = floorY - sinkDepth
+        local curY = myHrp.Position.Y
+
+        fleeTransiting = true
+        if vdESPState.setMovementBypass then vdESPState.setMovementBypass(myChar, true) end
+        unlockFleeConstraints(myChar, myHrp, false)
+
+        local lastStepAt = tick()
+        while isFleeValid() and myChar == player.Character and myHrp.Parent do
+            local hum = myChar:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health <= 0 or isCharacterKnocked(myChar) or isCharacterHooked(myChar) or (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) then
+                break
+            end
+            if vdESPState.autoFleeMode ~= "Underground In-Place (D12/S17)" then
+                break
+            end
+
+            local kNow = getKiller and getKiller()
+            local kHrpNow = kNow and kNow:FindFirstChild("HumanoidRootPart")
+            local curKDist = kHrpNow and (myHrp.Position - kHrpNow.Position).Magnitude or math.huge
+            if curKDist > (targetDist + 2) then
+                break
+            end
+
+            local dt = RunService.Heartbeat:Wait()
+            local nowTick = tick()
+            local effDt = math.clamp(nowTick - lastStepAt, 0.008, 0.06)
+            lastStepAt = nowTick
+
+            if curY > targetY + 0.05 then
+                curY = math.max(targetY, curY - (effDt * sinkSpeed))
+            else
+                curY = targetY
+            end
+
+            local targetHold = Vector3.new(standX, curY, standZ)
+            vdESPState.autoFleeHoldPos = targetHold
+            if vdESPState.setMovementBypass then vdESPState.setMovementBypass(myChar, true) end
+            unlockFleeConstraints(myChar, myHrp, false)
+            if not myHrp.Anchored then
+                myHrp.AssemblyLinearVelocity = Vector3.zero
+                myHrp.AssemblyAngularVelocity = Vector3.zero
+                myHrp.CFrame = CFrame.new(targetHold)
+            end
+        end
+
+        -- Killer moved beyond safe distance (or flee stopped): smoothly ascend back up at sinkSpeed before resuming repair
+        fleeTransiting = false
+        vdESPState.autoFleeHoldPos = nil
+        local surfaceY = floorY + 3.2
+        if myHrp.Parent and myChar.Parent then
+            local ascendTick = tick()
+            local ascStart = tick()
+            while (tick() - ascStart) < 2.2 and scriptRunning and myChar == player.Character and myHrp.Parent and myHrp.Position.Y < (surfaceY - 0.15) do
+                if vdESPState.autoFleeEnabled then
+                    local kCheck = getKiller and getKiller()
+                    local kCheckHrp = kCheck and kCheck:FindFirstChild("HumanoidRootPart")
+                    if kCheckHrp and (myHrp.Position - kCheckHrp.Position).Magnitude <= targetDist and isFleeValid() then
+                        -- Killer turned back early -> immediately resume holding underground
+                        fleeGroundY = nil
+                        return true
+                    end
+                end
+                local adt = RunService.Heartbeat:Wait()
+                local nowA = tick()
+                local effAdt = math.clamp(nowA - ascendTick, 0.008, 0.06)
+                ascendTick = nowA
+                curY = math.min(surfaceY, myHrp.Position.Y + (effAdt * sinkSpeed))
+                if not myHrp.Anchored then
+                    myHrp.AssemblyLinearVelocity = Vector3.zero
+                    myHrp.AssemblyAngularVelocity = Vector3.zero
+                    myHrp.CFrame = CFrame.new(standX, curY, standZ)
+                end
+            end
+            if not myHrp.Anchored and myHrp.Position.Y < (surfaceY - 0.3) then
+                myHrp.CFrame = CFrame.new(standX, surfaceY, standZ)
+            end
+            unlockFleeConstraints(myChar, myHrp, true)
+            if vdESPState.setMovementBypass then vdESPState.setMovementBypass(myChar, false) end
+        end
+        fleeGroundY = nil
+        return true
+    end
+
+    local function runSurfaceSmartFlee(myChar, myHrp, targetDist, isFleeValid)
+        local function castSolidRay(origin, dirVec, rp)
+            local curOrigin = origin
+            local remLen = dirVec.Magnitude
+            if remLen < 0.05 then return nil end
+            local unitDir = dirVec.Unit
+            local traveled = 0
+            for _ = 1, 3 do
+                local hit = workspace:Raycast(curOrigin, unitDir * remLen, rp)
+                if not hit or not hit.Instance then return nil end
+                if hit.Instance.CanCollide and not hit.Instance:FindFirstAncestor("Lobby") then
+                    return hit, traveled + hit.Distance
+                end
+                local adv = hit.Distance + 0.15
+                if adv >= remLen then return nil end
+                traveled = traveled + adv
+                remLen = remLen - adv
+                curOrigin = hit.Position + unitDir * 0.15
+            end
+            return nil
+        end
+
+        local rp = buildMapRayParams()
+        -- Ensure starting cleanly on the surface with solid collisions enabled
+        local curP = myHrp.Position
+        local initFY = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(curP.X, curP.Y + 8.0, curP.Z, myChar)
+        if initFY and curP.Y < (initFY - 0.3) then
+            myHrp.CFrame = CFrame.new(curP.X, initFY + 3.0, curP.Z)
+        end
+        vdESPState.autoFleeHoldPos = nil
+        fleeGroundY = nil
+        fleeTransiting = true
+        unlockFleeConstraints(myChar, myHrp, true)
+        pcall(function()
+            myChar:SetAttribute("Sprinting", true)
+            local remotes = getVDRemotes and getVDRemotes()
+            if remotes and remotes.Chase and remotes.Chase:FindFirstChild("Runevent") then
+                remotes.Chase.Runevent:FireServer(myChar, true)
+            end
+        end)
+
+        local rays16 = {}
+        for i = 0, 15 do
+            local ang = i * (math.pi / 8)
+            rays16[i + 1] = Vector3.new(math.cos(ang), 0, math.sin(ang))
+        end
+
+        local prevDir = nil
+        local stuckAnchorPos = myHrp.Position
+        local stuckCheckAt = tick()
+        local blockedDir = nil
+        local blockedUntil = 0
+        local lastStepAt = tick()
+
+        while isFleeValid() and myChar == player.Character and myHrp.Parent do
+            local hum = myChar:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health <= 0 or isCharacterKnocked(myChar) or isCharacterHooked(myChar) or (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) then
+                break
+            end
+            if vdESPState.autoFleeMode ~= "Surface Smart Route" then
+                break
+            end
+
+            local kNow = getKiller and getKiller()
+            local kHrpNow = kNow and kNow:FindFirstChild("HumanoidRootPart")
+            if not kHrpNow then break end
+
+            local pos = myHrp.Position
+            local kPos = kHrpNow.Position
+            local curKDist = (pos - kPos).Magnitude
+            if curKDist > (targetDist + 2) then
+                break
+            end
+
+            if blockedDir and tick() >= blockedUntil then
+                blockedDir = nil
+            end
+            if (tick() - stuckCheckAt) >= 0.40 then
+                if Vector3.new(pos.X - stuckAnchorPos.X, 0, pos.Z - stuckAnchorPos.Z).Magnitude < 1.5 and prevDir then
+                    blockedDir = prevDir
+                    blockedUntil = tick() + 1.0
+                end
+                stuckAnchorPos = pos
+                stuckCheckAt = tick()
+            end
+
+            local awayVec = Vector3.new(pos.X - kPos.X, 0, pos.Z - kPos.Z)
+            local awayDir = (awayVec.Magnitude >= 0.2) and awayVec.Unit or Vector3.new(1, 0, 0)
+            local probeLen = 20.0
+            local clearArr = {}
+            local validFloorArr = {}
+
+            local upperOrigin = pos + Vector3.new(0, 0.5, 0)
+            local lowerOrigin = pos + Vector3.new(0, -1.35, 0)
+            for idx, d in ipairs(rays16) do
+                local _, dU = castSolidRay(upperOrigin, d * probeLen, rp)
+                local _, dL = castSolidRay(lowerOrigin, d * probeLen, rp)
+                local fDist = math.min(dU or probeLen, dL or probeLen)
+                clearArr[idx] = fDist
+                local checkStep = math.min(fDist, 7.5)
+                local fx = pos.X + d.X * checkStep
+                local fz = pos.Z + d.Z * checkStep
+                local fy = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(fx, pos.Y + 4.5, fz, myChar)
+                validFloorArr[idx] = (fy ~= nil and math.abs((fy + 3.0) - pos.Y) <= 8.5)
+            end
+
+            local bestDir, bestScore = awayDir, -math.huge
+            for idx, d in ipairs(rays16) do
+                local fDist = clearArr[idx]
+                local prevIdx = ((idx - 2) % 16) + 1
+                local nextIdx = (idx % 16) + 1
+                local corridorWidth = (clearArr[prevIdx] + fDist + clearArr[nextIdx]) / 3.0
+
+                local futureStep = math.min(fDist, 12.0)
+                local futPos = Vector3.new(pos.X + d.X * futureStep, pos.Y, pos.Z + d.Z * futureStep)
+                local futKDist = (futPos - kPos).Magnitude
+
+                local sc = (d:Dot(awayDir) * 85) + (math.min(fDist, 20.0) * 4.6) + (corridorWidth * 1.8) + ((futKDist - curKDist) * 4.0)
+                if fDist < 3.4 then
+                    sc = sc - 950
+                elseif fDist < 6.5 then
+                    sc = sc - (6.5 - fDist) * 55
+                end
+                if not validFloorArr[idx] then
+                    sc = sc - 700
+                end
+                if curKDist < 38 and futKDist < curKDist then
+                    sc = sc - 320
+                end
+                if prevDir then
+                    sc = sc + (d:Dot(prevDir) * 24)
+                end
+                if blockedDir and d:Dot(blockedDir) > 0.35 then
+                    sc = sc - (280 * d:Dot(blockedDir))
+                end
+
+                if sc > bestScore then
+                    bestScore = sc
+                    bestDir = d
+                end
+            end
+
+            -- Smooth blend + WallSlide normal projection so doorways & generator edges slide seamlessly
+            local moveDir = prevDir and (prevDir:Lerp(bestDir, 0.55).Unit) or bestDir
+            local whHit, whDist = castSolidRay(lowerOrigin, moveDir * 3.0, rp)
+            if not whHit then
+                whHit, whDist = castSolidRay(upperOrigin, moveDir * 3.0, rp)
+            end
+            if whHit and (whDist or 3.0) < 2.5 then
+                local nFlat = Vector3.new(whHit.Normal.X, 0, whHit.Normal.Z)
+                if nFlat.Magnitude >= 0.05 then
+                    nFlat = nFlat.Unit
+                    local slid = moveDir - nFlat * moveDir:Dot(nFlat)
+                    if slid.Magnitude >= 0.08 then
+                        moveDir = slid.Unit
+                    else
+                        moveDir = Vector3.new(-nFlat.Z, 0, nFlat.X)
+                    end
+                end
+            end
+            prevDir = moveDir
+
+            local nowT = tick()
+            local effDt = math.clamp(nowT - lastStepAt, 0.012, 0.06)
+            lastStepAt = nowT
+            local surfSpeed = math.clamp(tonumber(vdESPState.autoFleeSurfaceSpeed) or 15.0, 8.0, 26.0)
+            local stepLen = effDt * surfSpeed
+
+            local nx = pos.X + moveDir.X * stepLen
+            local nz = pos.Z + moveDir.Z * stepLen
+            local checkAheadHit = castSolidRay(upperOrigin, moveDir * (stepLen + 1.1), rp)
+            if checkAheadHit then
+                -- Do not embed directly into wall surface
+                nx, nz = pos.X, pos.Z
+            end
+
+            local stepFY = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(nx, pos.Y + 4.5, nz, myChar)
+            local ny = pos.Y
+            if stepFY and math.abs((stepFY + 3.0) - pos.Y) <= 5.5 then
+                ny = stepFY + 3.0
+            end
+
+            local nextP = Vector3.new(nx, ny, nz)
+            if not myHrp.Anchored then
+                hum.WalkSpeed = surfSpeed
+                myHrp.AssemblyLinearVelocity = Vector3.zero
+                myHrp.AssemblyAngularVelocity = Vector3.zero
+                myHrp.CFrame = CFrame.lookAt(nextP, nextP + Vector3.new(moveDir.X, 0, moveDir.Z))
+            end
+
+            local stepDelay = math.clamp((tonumber(vdESPState.autoFleeSurfaceDelayMs) or 30) / 1000, 0.016, 0.12)
+            task.wait(stepDelay)
+        end
+
+        fleeTransiting = false
+        pcall(function()
+            if myChar and myChar.Parent then
+                myChar:SetAttribute("Sprinting", false)
+                local remotes = getVDRemotes and getVDRemotes()
+                if remotes and remotes.Chase and remotes.Chase:FindFirstChild("Runevent") then
+                    remotes.Chase.Runevent:FireServer(myChar, false)
+                end
+            end
+            unlockFleeConstraints(myChar, myHrp, true)
+        end)
+        return true
     end
 
     local function startAutoFleeThread()
@@ -9958,6 +10286,27 @@ pcall(function()
                         vdESPState.autoFleeBlocking = true
                         vdESPState.autoFleePauseUntil = tick() + 1.5
                         ghostEXHoldPos = nil
+
+                        local activeMode = vdESPState.autoFleeMode or "Underground In-Place (D12/S17)"
+                        if activeMode == "Underground In-Place (D12/S17)" then
+                            waitRepairUnlock(myChar, myHrp)
+                            if isFleeValid() and not isCharacterKnocked(myChar) and not (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) then
+                                runInPlaceUndergroundFlee(myChar, myHrp, targetDist, isFleeValid)
+                            end
+                            fleePendingGlide = false
+                            lastFleeAt = tick()
+                            vdESPState.autoFleeBlocking = false
+                            return
+                        elseif activeMode == "Surface Smart Route" then
+                            waitRepairUnlock(myChar, myHrp)
+                            if isFleeValid() and not isCharacterKnocked(myChar) and not (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) then
+                                runSurfaceSmartFlee(myChar, myHrp, targetDist, isFleeValid)
+                            end
+                            fleePendingGlide = false
+                            lastFleeAt = tick()
+                            vdESPState.autoFleeBlocking = false
+                            return
+                        end
 
                         local now = tick()
                         local holdPos = vdESPState.autoFleeHoldPos
@@ -10142,6 +10491,50 @@ pcall(function()
         },
         Callback = function(val)
             vdESPState.autoFleeDistance = tonumber(val) or 100
+        end
+    })
+
+    V_SurvivorEXSection:Dropdown({
+        Title = "Auto Flee Mode",
+        Description = "Underground In-Place (D12/S17), Surface Smart Route (Wall Avoid S15/30ms), or Underground Map Transit",
+        Values = {
+            "Underground In-Place (D12/S17)",
+            "Surface Smart Route",
+            "Underground Map Transit"
+        },
+        Value = "Underground In-Place (D12/S17)",
+        Callback = function(v)
+            vdESPState.autoFleeMode = v
+        end
+    })
+
+    V_SurvivorEXSection:Slider({
+        Title = "Auto Flee In-Place Depth",
+        Description = "Underground depth in studs for In-Place Auto Flee (5 - 16, default 12)",
+        Step = 0.5,
+        Value = { Min = 5, Max = 16, Default = 12 },
+        Callback = function(val)
+            vdESPState.autoFleeSinkDepth = tonumber(val) or 12.0
+        end
+    })
+
+    V_SurvivorEXSection:Slider({
+        Title = "Auto Flee In-Place Speed",
+        Description = "Descent/ascent speed in studs/sec for In-Place Auto Flee (5 - 60, default 17)",
+        Step = 1,
+        Value = { Min = 5, Max = 60, Default = 17 },
+        Callback = function(val)
+            vdESPState.autoFleeSinkSpeed = tonumber(val) or 17.0
+        end
+    })
+
+    V_SurvivorEXSection:Slider({
+        Title = "Auto Flee Surface Speed",
+        Description = "Smooth surface flee speed in studs/sec with surround wall avoidance (8 - 26, default 15)",
+        Step = 1,
+        Value = { Min = 8, Max = 26, Default = 15 },
+        Callback = function(val)
+            vdESPState.autoFleeSurfaceSpeed = tonumber(val) or 15.0
         end
     })
 end)
@@ -11992,16 +12385,17 @@ pcall(function()
             end
 
             local lbl = Instance.new("TextLabel")
-            lbl.Size = UDim2.new(0, 315, 0, 128)
-            lbl.Position = UDim2.new(1, -325, 0, 12)
+            lbl.Size = UDim2.new(0, 345, 0, 178)
+            lbl.Position = UDim2.new(1, -355, 0, 12)
             lbl.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
             lbl.BackgroundTransparency = 0.22
             lbl.TextColor3 = Color3.fromRGB(235, 245, 255)
             lbl.TextStrokeTransparency = 0.6
             lbl.Font = Enum.Font.Code
-            lbl.TextSize = 13
+            lbl.TextSize = 12
             lbl.TextXAlignment = Enum.TextXAlignment.Left
             lbl.TextYAlignment = Enum.TextYAlignment.Top
+            lbl.TextWrapped = true
             lbl.Active = false
             lbl.Parent = sg
             local pad = Instance.new("UIPadding")
@@ -12071,10 +12465,11 @@ pcall(function()
                             end
                         end
                         labHUDLabel.Text = string.format(
-                            "[VD TEST LAB] %s\nPos: %s | Depth: %s\n%s\nGen: %s\nHonestMode=%s",
+                            "[VD TEST LAB] %s\nPos: %s | Depth: %s\n%s\nGen: %s\nHonest=%s | Burst: %s",
                             tostring(vdESPState.testLabStatus or "IDLE"),
                             posStr, depthStr, anchStr, genStr,
-                            tostring(vdESPState.testHonestAnchorMode == true)
+                            tostring(vdESPState.testHonestAnchorMode == true),
+                            tostring(vdESPState.testBurstReport or "None")
                         )
                     end)
                     task.wait(0.15)
@@ -12568,6 +12963,257 @@ pcall(function()
                 setPartsNoCollide(c, false)
                 if vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, false) end
                 labRepairRunning = false
+            end)
+        end
+    })
+
+    -- ============================================================
+    -- BURST TELEPORT CALIBRATION MATRIX (100 / 300 / 500 / 1000 / 2000 MS)
+    -- ============================================================
+    local burstDelayChoice = "All Delays (Sweep)"
+    local burstTestMode = "Find Max Step & Dist (Auto Escalate)"
+    local burstTestStep = 25
+    local burstTestPlane = "Surface (Safe Floor)"
+    local burstTestRunning = false
+    local burstTestSession = 0
+
+    V_TestLabSection:Dropdown({
+        Title = "Burst Test Delay",
+        Description = "Select delay interval(s) between bursts (100, 300, 500, 1000, 2000 ms or All Sweep)",
+        Values = {
+            "All Delays (Sweep)",
+            "100 ms",
+            "300 ms",
+            "500 ms",
+            "1000 ms",
+            "2000 ms"
+        },
+        Value = "All Delays (Sweep)",
+        Callback = function(v)
+            burstDelayChoice = v
+        end
+    })
+
+    V_TestLabSection:Dropdown({
+        Title = "Burst Test Mode",
+        Description = "Auto Escalate discovers max safe single hop & total dist; Fixed Chain repeats slider step size",
+        Values = {
+            "Find Max Step & Dist (Auto Escalate)",
+            "Fixed Step Chain (Use Slider)"
+        },
+        Value = "Find Max Step & Dist (Auto Escalate)",
+        Callback = function(v)
+            burstTestMode = v
+        end
+    })
+
+    V_TestLabSection:Slider({
+        Title = "Burst Test Step Size (studs)",
+        Description = "Hop distance in studs for Fixed Step Chain mode (10 - 150 studs, default 25)",
+        Step = 5,
+        Value = { Min = 10, Max = 150, Default = 25 },
+        Callback = function(val)
+            burstTestStep = tonumber(val) or 25
+        end
+    })
+
+    V_TestLabSection:Dropdown({
+        Title = "Burst Test Plane",
+        Description = "Run bursts along open Surface floor or Underground at Test Underground Depth",
+        Values = {
+            "Surface (Safe Floor)",
+            "Underground (Depth Slider)"
+        },
+        Value = "Surface (Safe Floor)",
+        Callback = function(v)
+            burstTestPlane = v
+        end
+    })
+
+    V_TestLabSection:Toggle({
+        Title = "Run Burst Distance Test",
+        Description = "Tests max safe burst distance & speed per delay (results shown on HUD, Notify & F9)",
+        Default = false,
+        Callback = function(v)
+            burstTestRunning = v
+            burstTestSession = burstTestSession + 1
+            local mySess = burstTestSession
+            if not v then
+                vdESPState.transitMonitoringAnchor = false
+                local c = player.Character
+                setPartsNoCollide(c, false)
+                if c and vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, false) end
+                vdESPState.testLabStatus = "IDLE"
+                return
+            end
+
+            task.spawn(function()
+                local c = player.Character
+                local hrp = c and c:FindFirstChild("HumanoidRootPart")
+                local hum = c and c:FindFirstChildOfClass("Humanoid")
+                if not c or not hrp or not hum or hum.Health <= 0 then
+                    WindUI:Notify({ Title = "Burst Test", Content = "No active character!", Duration = 2 })
+                    burstTestRunning = false
+                    return
+                end
+
+                local function isBurstStop()
+                    return (not burstTestRunning) or (mySess ~= burstTestSession) or (not scriptRunning) or (c ~= player.Character) or (not hrp.Parent) or (hum.Health <= 0)
+                end
+
+                local delayMap = {
+                    ["100 ms"] = { 100 },
+                    ["300 ms"] = { 300 },
+                    ["500 ms"] = { 500 },
+                    ["1000 ms"] = { 1000 },
+                    ["2000 ms"] = { 2000 },
+                    ["All Delays (Sweep)"] = { 100, 300, 500, 1000, 2000 }
+                }
+                local delays = delayMap[burstDelayChoice] or { 100, 300, 500, 1000, 2000 }
+                local useUnderground = (burstTestPlane == "Underground (Depth Slider)")
+                local depth = math.clamp(tonumber(vdESPState.testUndergroundDepth) or 7.0, 3.0, 12.0)
+
+                -- Find clearest open 160-stud horizontal direction over map floor so walls/void don't taint results
+                local originPos = hrp.Position
+                local originCF = hrp.CFrame
+                local rpTest = buildMapRayParams()
+                local bestDir, bestClear = Vector3.new(0, 0, -1), -1
+                for idx = 0, 7 do
+                    local ang = idx * (math.pi / 4)
+                    local d = Vector3.new(math.cos(ang), 0, math.sin(ang))
+                    local maxFloorReach = 0
+                    for stepProbe = 20, 160, 20 do
+                        local px, pz = originPos.X + d.X * stepProbe, originPos.Z + d.Z * stepProbe
+                        local fy = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(px, originPos.Y + 12, pz, c)
+                        local wallHit = workspace:Raycast(originPos + Vector3.new(0, 0.5, 0), d * stepProbe, rpTest)
+                        if not fy or (not useUnderground and wallHit and wallHit.Instance and wallHit.Instance.CanCollide) then
+                            break
+                        end
+                        maxFloorReach = stepProbe
+                    end
+                    if maxFloorReach > bestClear then
+                        bestClear = maxFloorReach
+                        bestDir = d
+                    end
+                end
+
+                vdESPState.transitMonitoringAnchor = true
+                if vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, true) end
+                setPartsNoCollide(c, useUnderground)
+
+                local summaryParts = {}
+                local escalateSteps = { 15, 20, 25, 30, 40, 55, 75, 100, 130 }
+
+                for _, delayMs in ipairs(delays) do
+                    if isBurstStop() then break end
+
+                    -- Return gently & wait until previous server anchor cools off before probing this delay
+                    local waitUnlockStart = tick()
+                    while (hrp.Anchored or c:GetAttribute("AC_ServerAnchor") ~= nil) and (tick() - waitUnlockStart) < 4.5 and not isBurstStop() do
+                        vdESPState.testLabStatus = string.format("WAIT COOLDOWN (%dms)", delayMs)
+                        task.wait(0.2)
+                    end
+
+                    local seqSteps = {}
+                    if burstTestMode == "Fixed Step Chain (Use Slider)" then
+                        for k = 1, 8 do seqSteps[k] = math.clamp(burstTestStep or 25, 10, 150) end
+                    else
+                        for k, sv in ipairs(escalateSteps) do seqSteps[k] = sv end
+                    end
+
+                    local basePos = hrp.Position
+                    local baseFloor = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(basePos.X, basePos.Y + 6, basePos.Z, c)) or (basePos.Y - 3.0)
+                    local maxSafeStep = 0
+                    local cumDist = 0
+                    local stopReason = "COMPLETE"
+                    local stepVecDir = bestDir
+
+                    for hopIdx, stepSize in ipairs(seqSteps) do
+                        if isBurstStop() then break end
+                        vdESPState.testLabStatus = string.format("BURST %dms #%d (%dst)", delayMs, hopIdx, stepSize)
+
+                        local curP = hrp.Position
+                        local nextDistFromBase = cumDist + stepSize
+                        -- Reverse along bestDir if moving >130 studs so we stay well inside map floor bounds
+                        local candX = curP.X + stepVecDir.X * stepSize
+                        local candZ = curP.Z + stepVecDir.Z * stepSize
+                        local fy = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(candX, curP.Y + 12, candZ, c)
+                        if not fy then
+                            stepVecDir = -stepVecDir
+                            candX = curP.X + stepVecDir.X * stepSize
+                            candZ = curP.Z + stepVecDir.Z * stepSize
+                            fy = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(candX, curP.Y + 12, candZ, c)) or baseFloor
+                        end
+
+                        local targetY = useUnderground and (fy - depth) or (fy + 3.0)
+                        local targetP = Vector3.new(candX, targetY, candZ)
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.AssemblyAngularVelocity = Vector3.zero
+                        hrp.CFrame = CFrame.new(targetP)
+
+                        -- Observe at least max(delayMs, 220ms) to reliably catch server rollback / AC_ServerAnchor
+                        local waitSec = math.max(delayMs / 1000, 0.22)
+                        local wEnd = tick() + waitSec
+                        local hopFailed = false
+                        while tick() < wEnd and not isBurstStop() do
+                            RunService.Heartbeat:Wait()
+                            if hrp.Anchored or c:GetAttribute("AC_ServerAnchor") ~= nil then
+                                stopReason = "ANCHOR@" .. tostring(stepSize)
+                                hopFailed = true
+                                break
+                            end
+                            local act = hrp.Position
+                            if Vector3.new(act.X - targetP.X, 0, act.Z - targetP.Z).Magnitude > 9.5 then
+                                vdESPState.testRollbackCount = (vdESPState.testRollbackCount or 0) + 1
+                                stopReason = "RB@" .. tostring(stepSize)
+                                hopFailed = true
+                                break
+                            end
+                            if math.abs(act.Y - targetP.Y) > 0.25 then
+                                hrp.AssemblyLinearVelocity = Vector3.zero
+                                hrp.CFrame = CFrame.new(act.X, targetP.Y, act.Z)
+                            end
+                        end
+
+                        if hopFailed then
+                            break
+                        end
+                        if stepSize > maxSafeStep then
+                            maxSafeStep = stepSize
+                        end
+                        cumDist = nextDistFromBase
+                    end
+
+                    local effSpeed = (delayMs > 0) and (maxSafeStep / (delayMs / 1000)) or 0
+                    local rowStr = string.format("%dms:Step=%d Tot=%d (~%.0f/s %s)", delayMs, maxSafeStep, cumDist, effSpeed, stopReason)
+                    table.insert(summaryParts, rowStr)
+                    vdESPState.testBurstReport = table.concat(summaryParts, " | ")
+                    print("[TEST-LAB BURST] " .. rowStr .. string.format(" | Plane=%s Depth=%.1f", burstTestPlane, depth))
+
+                    if #delays > 1 then
+                        -- Cool down 2.0s cleanly between sweep delays
+                        task.wait(2.0)
+                    end
+                end
+
+                local finalReport = table.concat(summaryParts, "\n")
+                vdESPState.testBurstReport = table.concat(summaryParts, " | ")
+                vdESPState.testLabStatus = "BURST DONE"
+                WindUI:Notify({ Title = "Burst Matrix Result", Content = (#summaryParts > 0) and finalReport or "Cancelled", Duration = 8 })
+
+                if not hrp.Anchored and useUnderground then
+                    local finFY = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(hrp.Position.X, hrp.Position.Y + 12, hrp.Position.Z, c)
+                    if finFY and hrp.Position.Y < (finFY - 0.5) then
+                        hrp.CFrame = CFrame.new(hrp.Position.X, finFY + 3.2, hrp.Position.Z)
+                    end
+                elseif not hrp.Anchored and originCF then
+                    -- Stay nearby cleanly or keep collisions restored
+                    setPartsNoCollide(c, false)
+                end
+                vdESPState.transitMonitoringAnchor = false
+                setPartsNoCollide(c, false)
+                if vdESPState.setMovementBypass then vdESPState.setMovementBypass(c, false) end
+                burstTestRunning = false
             end)
         end
     })
