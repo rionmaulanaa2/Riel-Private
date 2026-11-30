@@ -320,16 +320,16 @@ local lastDetectedRole = nil
 vdESPState.hasGlobalMatchEnded = function()
     for _, root in ipairs({ workspace, ReplicatedStorage }) do
         if root then
-            for _, attr in ipairs({ "GameOver", "MatchOver", "MatchEnded", "RoundEnded", "GameEnded", "RoundOver", "InLobby", "Lobby" }) do
+            for _, attr in ipairs({ "GameOver", "MatchOver", "MatchEnded", "RoundEnded", "GameEnded", "RoundOver" }) do
                 if root:GetAttribute(attr) == true then
                     return true
                 end
             end
-            for _, stAttr in ipairs({ "State", "GameState", "RoundState", "MatchState", "Phase" }) do
+            for _, stAttr in ipairs({ "State", "GameState", "RoundState", "MatchState" }) do
                 local val = root:GetAttribute(stAttr)
                 if type(val) == "string" then
                     local low = val:lower()
-                    if low == "lobby" or low == "ended" or low == "gameover" or low == "results" or low == "intermission" or low == "postgame" then
+                    if low == "ended" or low == "gameover" or low == "results" or low == "postgame" or low == "intermission" then
                         return true
                     end
                 end
@@ -344,8 +344,12 @@ vdESPState.hasGlobalMatchEnded = function()
                 local gLow = gui.Name:lower()
                 if not gLow:find("windui") and not gLow:find("skillcheck") and not gLow:find("riel") then
                     if gLow:find("matchresult") or gLow:find("endscreen") or gLow:find("postgame") or gLow:find("gameover")
-                        or gLow:find("roundover") or gLow:find("roundend") or gLow:find("matchend") or gLow:find("results") then
-                        return true
+                        or gLow:find("roundover") or gLow:find("roundend") or gLow:find("matchend") then
+                        for _, child in ipairs(gui:GetChildren()) do
+                            if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.X > 30 and child.AbsoluteSize.Y > 30 then
+                                return true
+                            end
+                        end
                     end
                 end
             end
@@ -411,9 +415,6 @@ vdESPState.detectRole = function()
     if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player) then
         return "Lobby"
     end
-    if vdESPState.hasGlobalMatchEnded() then
-        return "Lobby"
-    end
     if player.Team then
         local tName = player.Team.Name:lower()
         if tName:find("lobby") or tName:find("spectat") then
@@ -427,14 +428,11 @@ vdESPState.detectRole = function()
             return "Lobby"
         end
     end
-
-    local hasMap = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
-    local hasGens = CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0
-    if not hasMap and not hasGens then
+    if vdESPState.hasGlobalMatchEnded() then
         return "Lobby"
     end
 
-    -- Use pure game-state Killer check so ESP never gets tricked by stray toggles or SelectedKiller
+    -- Use pure game-state Killer check FIRST (independent of Map folder naming!)
     if vdESPState.isActualKiller() then
         return "Killer"
     end
@@ -456,7 +454,10 @@ vdESPState.detectRole = function()
     if myChar:GetAttribute("isRepairing") ~= nil or myChar:GetAttribute("isHealing") ~= nil or myChar:GetAttribute("HookCount") ~= nil then
         return "Survivor"
     end
-    if hasMap or hasGens then
+    if workspace:FindFirstChild("Map") or workspace:FindFirstChild("map") then
+        return "Survivor"
+    end
+    if CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0 then
         return "Survivor"
     end
 
@@ -674,7 +675,7 @@ task.spawn(function()
                                 vdESPState.lastAppliedEXRole = "Killer"
                             end
                         end
-                        if vdESPState.autoKillerEXEnabled and vdESPState.lastAppliedKillerRole ~= "Killer" then
+                        if vdESPState.autoKillerEXEnabled and vdESPState.lastAppliedKillerRole ~= "Killer" and (tick() - (vdESPState.matchStartTime or 0)) >= 0.8 then
                             if vdESPState.applyRoleKillerEX("Killer") then
                                 vdESPState.lastAppliedKillerRole = "Killer"
                             end
@@ -5523,14 +5524,11 @@ local function clearGhostEXGenMarker()
         pcall(function() ghostEXHighlight:Destroy() end)
         ghostEXHighlight = nil
     end
+    if ghostEXHighlightModel and ghostEXHighlightModel.Parent then
+        local oldHl = ghostEXHighlightModel:FindFirstChild("GhostEXGenHighlight")
+        if oldHl then pcall(function() oldHl:Destroy() end) end
+    end
     ghostEXHighlightModel = nil
-    pcall(function()
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj.Name == "GhostEXGenHighlight" then
-                obj:Destroy()
-            end
-        end
-    end)
 end
 
 local function setGhostEXGenMarker(genModel, targetPoint)
@@ -5682,7 +5680,8 @@ local function findNearestGeneratorSlotsEX(excludeModel)
         end
     end)
 
-    if not next(genBuckets) then
+    if not next(genBuckets) and (tick() - (vdESPState.lastGenFallbackScanTick or 0)) >= 4.0 then
+        vdESPState.lastGenFallbackScanTick = tick()
         for _, obj in ipairs(workspace:GetDescendants()) do
             if obj:IsA("BasePart") and (obj.Name == "RepairPoint" or obj.Name == "GeneratorPoint") then
                 addPoint(obj)
@@ -6576,6 +6575,14 @@ pcall(function()
     local lastExitNotifyTick = 0
     local lastGuiScanTick = 0
     local cachedGuiFixedGens = 0
+    local activeMarkerHighlight = nil
+    local cachedExitGates = {}
+    local lastGateCacheTick = 0
+    local lastGateFallbackTick = 0
+    local lastGenFallbackTick4C = 0
+    local cachedFixedStatus = 0
+    local cachedTotalGens = 0
+    local lastFixedCheckTick = 0
 
     local function isAnyLeverExitEnabled()
         return vdESPState and (vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and scriptRunning
@@ -6590,10 +6597,9 @@ pcall(function()
     end
 
     local function clearMarker()
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj:IsA("Highlight") and obj.Name == "AutoLeverEXHighlight" then
-                pcall(function() obj:Destroy() end)
-            end
+        if activeMarkerHighlight then
+            pcall(function() activeMarkerHighlight:Destroy() end)
+            activeMarkerHighlight = nil
         end
     end
 
@@ -6614,9 +6620,13 @@ pcall(function()
             hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
             hl.Adornee = adornee
             hl.Parent = adornee
-        elseif hl.FillColor ~= fillCol then
-            hl.FillColor = fillCol
-            hl.OutlineColor = outCol
+            activeMarkerHighlight = hl
+        else
+            activeMarkerHighlight = hl
+            if hl.FillColor ~= fillCol then
+                hl.FillColor = fillCol
+                hl.OutlineColor = outCol
+            end
         end
     end
 
@@ -6689,7 +6699,10 @@ pcall(function()
         return false
     end
 
-    local function getFixedGeneratorStatus(myChar)
+    local function getFixedGeneratorStatus(myChar, forceRefresh)
+        if not forceRefresh and (tick() - lastFixedCheckTick) < 0.8 and (not vdESPState or not vdESPState.autoLeverEXWantsPriority) then
+            return cachedFixedStatus, cachedTotalGens
+        end
         local uniqueGens = {}
         local genList = {}
         local function addGen(obj)
@@ -6727,7 +6740,8 @@ pcall(function()
             end
         end
 
-        if #genList == 0 then
+        if #genList == 0 and (tick() - lastGenFallbackTick4C) >= 5.0 then
+            lastGenFallbackTick4C = tick()
             for _, obj in ipairs(workspace:GetDescendants()) do
                 if obj:IsA("BasePart") and (obj.Name == "RepairPoint" or obj.Name == "GeneratorPoint") then
                     addGen(obj)
@@ -6824,6 +6838,9 @@ pcall(function()
             fixed = cachedGuiFixedGens
         end
 
+        cachedFixedStatus = fixed
+        cachedTotalGens = #genList
+        lastFixedCheckTick = tick()
         return fixed, #genList
     end
 
@@ -7124,7 +7141,19 @@ pcall(function()
         return low == "exits" or low == "exitgates" or low == "gates" or low == "levers" or low == "exit" or low == "doors"
     end
 
-    local function collectExitLevers(myChar)
+    local function collectExitLevers(myChar, forceRefresh)
+        if not forceRefresh and #cachedExitGates > 0 and (tick() - lastGateCacheTick) < 1.5 then
+            local allValid = true
+            for _, g in ipairs(cachedExitGates) do
+                if not g.point or not g.point.Parent then
+                    allValid = false
+                    break
+                end
+            end
+            if allValid then
+                return cachedExitGates
+            end
+        end
         local byModel = {}
         local ordered = {}
 
@@ -7291,7 +7320,8 @@ pcall(function()
             end
         end
 
-        if #ordered == 0 then
+        if #ordered == 0 and (tick() - lastGateFallbackTick) >= 5.0 then
+            lastGateFallbackTick = tick()
             for _, desc in ipairs(workspace:GetDescendants()) do
                 if desc:IsA("ProximityPrompt") then
                     local txt = ((desc.ObjectText or "") .. " " .. (desc.ActionText or "") .. " " .. (desc.Parent and desc.Parent.Name or "")):lower()
@@ -7307,6 +7337,8 @@ pcall(function()
             end
         end
 
+        cachedExitGates = ordered
+        lastGateCacheTick = tick()
         return ordered
     end
 
@@ -7682,6 +7714,32 @@ pcall(function()
             return isAnyLeverExitEnabled() and vdESPState.autoLeverEXSession == thisSession
         end
 
+        local function clearHoldConns()
+            if autoLeverSteppedConn then pcall(function() autoLeverSteppedConn:Disconnect() end) autoLeverSteppedConn = nil end
+            if autoLeverHeartbeatConn then pcall(function() autoLeverHeartbeatConn:Disconnect() end) autoLeverHeartbeatConn = nil end
+        end
+
+        local function ensureHoldConns()
+            if not autoLeverSteppedConn then
+                autoLeverSteppedConn = RunService.Stepped:Connect(function()
+                    if not isStillRunning() or not autoLeverHoldPos then
+                        clearHoldConns()
+                        return
+                    end
+                    pcall(function() enforcePos(0.25) end)
+                end)
+            end
+            if not autoLeverHeartbeatConn then
+                autoLeverHeartbeatConn = RunService.Heartbeat:Connect(function()
+                    if not isStillRunning() or not autoLeverHoldPos then
+                        clearHoldConns()
+                        return
+                    end
+                    pcall(function() enforcePos(0.25) end)
+                end)
+            end
+        end
+
         local remotes = getVDRemotes and getVDRemotes()
         if remotes and remotes.Exit and remotes.Exit:FindFirstChild("LeverAnim") then
             pcall(function()
@@ -7702,30 +7760,6 @@ pcall(function()
             end)
         end
 
-        autoLeverSteppedConn = RunService.Stepped:Connect(function()
-            if not isStillRunning() then
-                if autoLeverSteppedConn then pcall(function() autoLeverSteppedConn:Disconnect() end) autoLeverSteppedConn = nil end
-                return
-            end
-            pcall(function() enforcePos(0.25) end)
-        end)
-
-        autoLeverHeartbeatConn = RunService.Heartbeat:Connect(function()
-            if not isStillRunning() then
-                if autoLeverHeartbeatConn then pcall(function() autoLeverHeartbeatConn:Disconnect() end) autoLeverHeartbeatConn = nil end
-                return
-            end
-            pcall(function() enforcePos(0.25) end)
-        end)
-
-        -- Ultra-fast 0.0001s real-position checker
-        task.spawn(function()
-            while isStillRunning() do
-                pcall(function() enforcePos(0.25) end)
-                task.wait(0.0001)
-            end
-        end)
-
         -- Main Auto Lever EX & Auto Exit EX Coordinator Thread
         task.spawn(function()
             local trackedChar = nil
@@ -7739,11 +7773,12 @@ pcall(function()
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
+                        clearHoldConns()
                         autoLeverPoint = nil
                         autoLeverModel = nil
                         autoLeverFloorY = nil
                         clearMarker()
-                        task.wait(0.25)
+                        task.wait(0.75)
                         return
                     end
 
@@ -7757,6 +7792,13 @@ pcall(function()
                         initialDoorCenter = {}
                         gateWasEnabledPrompt = {}
                         savedPromptState = {}
+                        cachedExitGates = {}
+                        lastGateCacheTick = 0
+                        lastGateFallbackTick = 0
+                        lastGenFallbackTick4C = 0
+                        cachedFixedStatus = 0
+                        cachedTotalGens = 0
+                        lastFixedCheckTick = 0
                         unreadyLockoutUntil = 0
                         sawMultiGensLeft = false
                         escapetimeTriggeredTick = 0
@@ -7765,6 +7807,7 @@ pcall(function()
                         autoLeverRetryStep = 0
                         autoLeverOrigCFrame = nil
                         autoLeverHoldPos = nil
+                        clearHoldConns()
                         autoLeverPoint = nil
                         autoLeverModel = nil
                         autoLeverFloorY = nil
@@ -7780,8 +7823,9 @@ pcall(function()
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
+                        clearHoldConns()
                         clearMarker()
-                        task.wait(0.25)
+                        task.wait(0.75)
                         return
                     end
 
@@ -7789,12 +7833,20 @@ pcall(function()
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
+                        clearHoldConns()
                         clearMarker()
-                        task.wait(0.15)
+                        task.wait(0.65)
                         return
                     end
 
                     local fixedGens, _ = getFixedGeneratorStatus(myChar)
+                    -- Zero-lag idle sleep: when only Auto Exit EX is waiting early-game (< 4 gens, no Escapetime), skip gate scanning
+                    if not vdESPState.autoLeverEXEnabled and escapetimeTriggeredTick == 0 and fixedGens < 4 then
+                        clearHoldConns()
+                        task.wait(0.75)
+                        return
+                    end
+
                     local allGates = collectExitLevers(myChar)
                     local openGates = {}
                     local openScoreByGate = {}
@@ -8008,8 +8060,9 @@ pcall(function()
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
+                        clearHoldConns()
                         clearMarker()
-                        task.wait(0.35)
+                        task.wait(0.5)
                         return
                     end
 
@@ -8059,8 +8112,9 @@ pcall(function()
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
+                        clearHoldConns()
                         clearMarker()
-                        task.wait(0.25)
+                        task.wait(0.5)
                         return
                     end
 
@@ -8131,6 +8185,7 @@ pcall(function()
                         -- Stand naturally on surface facing the lever switch (zero 10,000Hz CFrame lock!)
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
+                        clearHoldConns()
                         setLeverCollisionState(myChar, true)
                         if vdESPState.setMovementBypass then
                             vdESPState.setMovementBypass(myChar, false)
@@ -8144,10 +8199,11 @@ pcall(function()
                     else
                         autoLeverHoldPos = destPos
                         vdESPState.autoLeverEXHoldPos = destPos
+                        ensureHoldConns()
                         local settleEnd = tick() + 0.14
                         while tick() < settleEnd and isStillRunning() and targetPt.Parent do
                             enforcePos(0.20)
-                            task.wait(0.0001)
+                            RunService.Heartbeat:Wait()
                         end
                     end
 
@@ -8240,6 +8296,7 @@ pcall(function()
                             autoLeverRetryStep = 0
                             autoLeverHoldPos = nil
                             vdESPState.autoLeverEXHoldPos = nil
+                            clearHoldConns()
                             pcall(function()
                                 WindUI:Notify({ Title = "✅ Auto Lever EX", Content = vdESPState.autoExitEXEnabled and "Gate open! Heading into Exit..." or "Exit Gate 100% open!", Duration = 2 })
                             end)
@@ -8308,6 +8365,7 @@ pcall(function()
                                     vdESPState.autoLeverEXWantsPriority = false
                                     autoLeverHoldPos = nil
                                     vdESPState.autoLeverEXHoldPos = nil
+                                    clearHoldConns()
                                     clearMarker()
                                     task.wait(0.2)
                                     return
@@ -8316,6 +8374,7 @@ pcall(function()
                                 vdESPState.autoLeverEXPaused = true
                                 autoLeverHoldPos = nil
                                 vdESPState.autoLeverEXHoldPos = nil
+                                clearHoldConns()
                                 unlockMotion(myChar, myHrp, false, true)
                                 local pauseEnd = tick() + 1.2
                                 while tick() < pauseEnd and isStillRunning() and not isYieldedByOtherFeatures(myChar, targetPt) do
@@ -8332,6 +8391,7 @@ pcall(function()
                                 destPos = computeLeverTargetPos(targetPt, targetModel, useSurface)
                                 autoLeverHoldPos = (not useSurface) and destPos or nil
                                 vdESPState.autoLeverEXHoldPos = autoLeverHoldPos
+                                if useSurface then clearHoldConns() end
                                 autoLeverTransiting = true
                                 if vdESPState.microTransitTo then
                                     vdESPState.microTransitTo(myChar, myHrp, destPos, function()
@@ -8345,6 +8405,8 @@ pcall(function()
                                         vdESPState.setMovementBypass(myChar, false)
                                     end
                                     myHrp.CFrame = CFrame.lookAt(destPos, Vector3.new(targetPt.Position.X, destPos.Y, targetPt.Position.Z))
+                                else
+                                    ensureHoldConns()
                                 end
                                 attemptStart = tick()
                                 lastProgressTime = attemptStart
