@@ -98,7 +98,7 @@ local vdESPState = {
     autoLeverEXPaused = false,
     autoLeverEXWantsPriority = false,
     autoLeverEXToggle = nil,
-    autoExitEXEnabled = true,
+    autoExitEXEnabled = false,
     autoExitEXToggle = nil,
     isLocalCaptured = nil,
     setMovementBypass = nil,
@@ -320,6 +320,10 @@ local function checkPlayerKillerStatus()
     return vdESPState.isActualKiller()
 end
 
+vdESPState.isAnyKillerFeatureActive = function()
+    return autoCatchEnabled or autoCatchEXEnabled or autoAimSurvivorEnabled or autoHitSurvivorEnabled or autoHookSurvivorEnabled
+end
+
 isPlayerKiller = checkPlayerKillerStatus
 
 autoRoleAdaptEnabled = false -- Default to false so it NEVER disables active user toggles
@@ -369,13 +373,18 @@ end
 vdESPState.countLivingMatchSurvivors = function()
     local living = 0
     local counted = {}
+    local myChar = player.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= player then
             local c = plr.Character
             if c and c.Parent and c:IsDescendantOf(workspace) and not counted[c] then
                 counted[c] = true
                 local hum = c:FindFirstChildOfClass("Humanoid")
+                local cHrp = c:FindFirstChild("HumanoidRootPart")
+                local inArena = (not myHrp) or (not cHrp) or ((myHrp.Position - cHrp.Position).Magnitude < 700)
                 if hum and hum.Health > 0
+                    and inArena
                     and c:GetAttribute("IsDead") ~= true
                     and c:GetAttribute("Sacrificed") ~= true
                     and c:GetAttribute("HasEscaped") ~= true
@@ -394,8 +403,11 @@ vdESPState.countLivingMatchSurvivors = function()
                     if c:IsA("Model") and c ~= player.Character and c:IsDescendantOf(workspace) and not counted[c] then
                         counted[c] = true
                         local hum = c:FindFirstChildOfClass("Humanoid")
+                        local cHrp = c:FindFirstChild("HumanoidRootPart")
                         local ownerPlr = Players:GetPlayerFromCharacter(c)
+                        local inArena = (not myHrp) or (not cHrp) or ((myHrp.Position - cHrp.Position).Magnitude < 700)
                         if ownerPlr ~= player and hum and hum.Health > 0
+                            and inArena
                             and c:GetAttribute("IsDead") ~= true
                             and c:GetAttribute("Sacrificed") ~= true
                             and c:GetAttribute("HasEscaped") ~= true
@@ -414,18 +426,22 @@ end
 vdESPState.detectRole = function()
     local myChar = player.Character
     if not myChar or not myChar.Parent or not myChar:FindFirstChild("HumanoidRootPart") then
+        vdESPState.firstMapSeenTick = 0
         return "Lobby"
     end
     local myHum = myChar:FindFirstChildOfClass("Humanoid")
     if myHum and myHum.Health <= 0 then
+        vdESPState.firstMapSeenTick = 0
         return "Lobby"
     end
     if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player) then
+        vdESPState.firstMapSeenTick = 0
         return "Lobby"
     end
     if player.Team then
         local tName = player.Team.Name:lower()
         if tName:find("lobby") or tName:find("spectat") then
+            vdESPState.firstMapSeenTick = 0
             return "Lobby"
         end
     end
@@ -433,40 +449,77 @@ vdESPState.detectRole = function()
     if type(pRole) == "string" then
         local rLower = pRole:lower()
         if rLower == "lobby" or rLower:find("spectat") then
+            vdESPState.firstMapSeenTick = 0
             return "Lobby"
         end
     end
     if vdESPState.hasGlobalMatchEnded() then
+        vdESPState.firstMapSeenTick = 0
         return "Lobby"
     end
 
     -- Use pure game-state Killer check FIRST (independent of Map folder naming!)
     if vdESPState.isActualKiller() then
+        vdESPState.firstMapSeenTick = 0
         return "Killer"
     end
 
-    -- Confirm player is actively in match as Survivor (not standing in pre-match Lobby)
+    -- Confirm player is actively in match as Survivor (not standing in pre-match Lobby or pending Killer spawn)
     if player.Team and player.Team.Name:lower():find("survivor") then
+        vdESPState.firstMapSeenTick = 0
         return "Survivor"
     end
     if type(pRole) == "string" and pRole:lower():find("survivor") then
+        vdESPState.firstMapSeenTick = 0
         return "Survivor"
     end
     if CollectionService and (CollectionService:HasTag(myChar, "Survivor") or CollectionService:HasTag(player, "Survivor")) then
+        vdESPState.firstMapSeenTick = 0
         return "Survivor"
     end
     local pg = player:FindFirstChild("PlayerGui")
     if pg and (isScreenGuiActive(pg:FindFirstChild("Survivor-mob")) or isScreenGuiActive(pg:FindFirstChild("Survivor")) or isScreenGuiActive(pg:FindFirstChild("Survivor-con"))) then
+        vdESPState.firstMapSeenTick = 0
         return "Survivor"
     end
     if myChar:GetAttribute("isRepairing") ~= nil or myChar:GetAttribute("isHealing") ~= nil or myChar:GetAttribute("HookCount") ~= nil then
+        vdESPState.firstMapSeenTick = 0
         return "Survivor"
     end
-    if workspace:FindFirstChild("Map") or workspace:FindFirstChild("map") then
+
+    -- If another player/NPC is already confirmed Killer (without recursing into isPlayerKiller), we are Survivor
+    local otherKillerFound = false
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player and plr.Character and plr.Character ~= myChar and isCharacterKiller and isCharacterKiller(plr.Character, plr) then
+            otherKillerFound = true
+            break
+        end
+    end
+    if not otherKillerFound and CollectionService then
+        pcall(function()
+            for _, obj in ipairs(CollectionService:GetTagged("Killer")) do
+                if obj and obj:IsA("Model") and obj ~= myChar and obj:IsDescendantOf(workspace) then
+                    otherKillerFound = true
+                    break
+                end
+            end
+        end)
+    end
+    if otherKillerFound then
+        vdESPState.firstMapSeenTick = 0
         return "Survivor"
     end
-    if CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0 then
-        return "Survivor"
+
+    local hasMap = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
+    local hasGens = CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0
+    if hasMap or hasGens then
+        if (vdESPState.firstMapSeenTick or 0) == 0 then
+            vdESPState.firstMapSeenTick = tick()
+        elseif (tick() - vdESPState.firstMapSeenTick) >= 1.6 then
+            return "Survivor"
+        end
+    else
+        vdESPState.firstMapSeenTick = 0
     end
 
     return "Lobby"
@@ -534,6 +587,8 @@ vdESPState.applyRoleKillerEX = function(role)
     else
         vdESPState.setToggleSafe(vdESPState.autoCatchEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoCatchToggle, false)
+        autoCatchEXEnabled = false
+        autoCatchEnabled = false
         return true
     end
 end
@@ -651,6 +706,20 @@ task.spawn(function()
                     vdESPState.lastAppliedKillerRole = nil
                     vdESPState.killerSawLivingSurvivor = false
                     vdESPState.killerNoSurvivorsSince = 0
+                    -- Always force Auto Catch EX / Survivor EX OFF while in Lobby
+                    local anyActiveInLobby = autoCatchEXEnabled
+                        or autoCatchEnabled
+                        or (vdESPState.autoCatchEXToggle and vdESPState.autoCatchEXToggle.Value == true)
+                        or (vdESPState.autoCatchToggle and vdESPState.autoCatchToggle.Value == true)
+                        or vdESPState.autoExitEXEnabled
+                        or vdESPState.autoLeverEXEnabled
+                        or ghostRepairEXEnabled
+                        or vdESPState.autoFleeEnabled
+                        or vdESPState.fleeKnockEXEnabled
+                        or vdESPState.rescueEXEnabled
+                    if anyActiveInLobby then
+                        vdESPState.shutdownAllEXOnMatchEnd(nil)
+                    end
                 end
             else
                 if not vdESPState.matchFinishedHandled then
@@ -679,12 +748,27 @@ task.spawn(function()
                             end
                         end
                     elseif matchRole == "Killer" then
-                        if vdESPState.lastAppliedEXRole ~= "Killer" then
+                        if vdESPState.lastAppliedEXRole ~= "Killer"
+                            or vdESPState.autoExitEXEnabled
+                            or vdESPState.autoLeverEXEnabled
+                            or ghostRepairEXEnabled
+                            or vdESPState.autoFleeEnabled
+                            or vdESPState.fleeKnockEXEnabled
+                            or vdESPState.rescueEXEnabled then
                             if vdESPState.applyRoleSurvivorEX("Killer") then
                                 vdESPState.lastAppliedEXRole = "Killer"
                             end
+                            vdESPState.autoLeverEXEnabled = false
+                            vdESPState.autoExitEXEnabled = false
+                            vdESPState.autoLeverEXHoldPos = nil
+                            vdESPState.autoLeverEXWantsPriority = false
+                            vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
+                            ghostRepairEXEnabled = false
+                            vdESPState.autoFleeEnabled = false
+                            vdESPState.fleeKnockEXEnabled = false
+                            vdESPState.rescueEXEnabled = false
                         end
-                        if vdESPState.autoKillerEXEnabled and vdESPState.lastAppliedKillerRole ~= "Killer" and (tick() - (vdESPState.matchStartTime or 0)) >= 0.8 then
+                        if vdESPState.autoKillerEXEnabled and vdESPState.lastAppliedKillerRole ~= "Killer" and (tick() - (vdESPState.matchStartTime or 0)) >= 0.35 then
                             if vdESPState.applyRoleKillerEX("Killer") then
                                 vdESPState.lastAppliedKillerRole = "Killer"
                             end
@@ -5791,7 +5875,8 @@ stopGhostRepairEX = function()
     pcall(function()
         local myChar = player.Character
         local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
-        if ghostAutoReturn and ghostEXOriginalCFrame and myHrp then
+        local isKillerNow = (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller()) or autoCatchEnabled or autoCatchEXEnabled
+        if not isKillerNow and ghostAutoReturn and ghostEXOriginalCFrame and myHrp then
             if vdESPState.microTransitTo then
                 vdESPState.microTransitTo(myChar, myHrp, ghostEXOriginalCFrame.Position, nil, false)
             end
@@ -5837,6 +5922,9 @@ local function startGhostRepairEXThread()
     ghostEXRetryDepthStep = 0
 
     local function checkEXActive()
+        if (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller()) or autoCatchEnabled or autoCatchEXEnabled then
+            return false
+        end
         return ghostRepairEXEnabled and (ghostRepairEXSession == thisSession) and scriptRunning
     end
 
@@ -6706,7 +6794,8 @@ pcall(function()
     local function isYieldedByOtherFeatures(myChar, targetObjOrPos, forExitWalk)
         if not myChar or not myChar:IsDescendantOf(workspace) then return true end
         if hasLocalEscaped(myChar) then return true end
-        if isPlayerKiller and isPlayerKiller() then return true end
+        if (vdESPState and ((vdESPState.isActualKiller and vdESPState.isActualKiller()) or (vdESPState.isAnyKillerFeatureActive and vdESPState.isAnyKillerFeatureActive()))) or (isPlayerKiller and isPlayerKiller()) then return true end
+        if vdESPState and vdESPState.detectRole and vdESPState.detectRole() ~= "Survivor" then return true end
         if isCharacterHooked and isCharacterHooked(myChar) then return true end
         if isCharacterKnocked and isCharacterKnocked(myChar) then return true end
         if vdESPState then
@@ -7861,6 +7950,25 @@ pcall(function()
                         return
                     end
 
+                    -- Hard Killer / Lobby Lockout: Killer NEVER goes to gates or exits from gates
+                    local isKillerSelf = (vdESPState.isActualKiller and vdESPState.isActualKiller())
+                        or (vdESPState.isAnyKillerFeatureActive and vdESPState.isAnyKillerFeatureActive())
+                    local curRole = vdESPState.detectRole and vdESPState.detectRole()
+                    if isKillerSelf or curRole ~= "Survivor" then
+                        vdESPState.autoLeverEXWantsPriority = false
+                        autoLeverHoldPos = nil
+                        vdESPState.autoLeverEXHoldPos = nil
+                        clearHoldConns()
+                        clearMarker()
+                        if isKillerSelf then
+                            vdESPState.autoLeverEXEnabled = false
+                            vdESPState.autoExitEXEnabled = false
+                            vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
+                        end
+                        task.wait(0.75)
+                        return
+                    end
+
                     if isYieldedByOtherFeatures(myChar, nil) then
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
@@ -8488,8 +8596,8 @@ pcall(function()
 
         vdESPState.autoExitEXToggle = V_SurvivorEXSection:Toggle({
             Title = "Auto Exit EX",
-            Description = "Automatically moves underground to an opened Exit Gate and escapes cleanly",
-            Default = true,
+            Description = "Automatically moves underground to an opened Exit Gate and escapes cleanly (Survivors only)",
+            Default = false,
             Callback = function(v)
                 if not vdESPState then return end
                 vdESPState.autoExitEXEnabled = v
@@ -8503,14 +8611,6 @@ pcall(function()
                 end
             end
         })
-
-        if vdESPState.autoExitEXEnabled then
-            task.defer(function()
-                if isAnyLeverExitEnabled() then
-                    startAutoLeverEX()
-                end
-            end)
-        end
     end
 end)
 
@@ -9686,6 +9786,9 @@ pcall(function()
         vdESPState.autoFleeSession = (vdESPState.autoFleeSession or 0) + 1
         local mySession = vdESPState.autoFleeSession
         local function isFleeValid()
+            if (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller()) or autoCatchEnabled or autoCatchEXEnabled then
+                return false
+            end
             return vdESPState.autoFleeEnabled == true and mySession == vdESPState.autoFleeSession and scriptRunning
         end
 
@@ -9774,6 +9877,8 @@ pcall(function()
                     end
 
                     if (isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player))
+                        or (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller())
+                        or autoCatchEnabled or autoCatchEXEnabled
                         or isCharacterHooked(myChar)
                         or isCharacterKnocked(myChar)
                         or (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) then
@@ -10253,6 +10358,9 @@ pcall(function()
         vdESPState.fleeKnockEXSession = (vdESPState.fleeKnockEXSession or 0) + 1
         local mySession = vdESPState.fleeKnockEXSession
         local function isSessionValid()
+            if (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller()) or autoCatchEnabled or autoCatchEXEnabled then
+                return false
+            end
             return vdESPState.fleeKnockEXEnabled == true and mySession == vdESPState.fleeKnockEXSession and scriptRunning
         end
 
@@ -11384,6 +11492,8 @@ pcall(function()
                     end
 
                     if (isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player))
+                        or (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller())
+                        or autoCatchEnabled or autoCatchEXEnabled
                         or isCharacterHooked(myChar)
                         or isCharacterKnocked(myChar)
                         or (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar))
@@ -13255,6 +13365,7 @@ local currentKillerTarget = nil
 local killerAimConn = nil
 local catchBotsIgnoredActive = false
 local killerSafeTeleportStep = 3.5
+local EX_MAX_TARGET_DISTANCE = 700
 local VirtualInputManager = nil
 pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
 
@@ -13427,19 +13538,21 @@ local function collectSurvivorCandidateModels(myChar)
 end
 
 -- Checks if Auto Catch detects >= 5 active match targets where at least one is a bot (and real players exist)
-local function evaluateCatchBotIgnore(myChar)
+local function evaluateCatchBotIgnore(myChar, maxDist)
     local totalCount = 0
     local botCount = 0
     local humanCount = 0
     local killerChar = (not (isPlayerKiller and isPlayerKiller())) and (getKiller and getKiller()) or nil
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
 
     for _, c in ipairs(collectSurvivorCandidateModels(myChar)) do
         if c ~= myChar and c ~= killerChar then
             local hrp = c:FindFirstChild("HumanoidRootPart")
             local hum = c:FindFirstChildOfClass("Humanoid")
             if hrp and hum and hum.Health > 0 then
+                local withinDist = (not maxDist) or (not myHrp) or ((myHrp.Position - hrp.Position).Magnitude < maxDist)
                 local plr = Players:GetPlayerFromCharacter(c)
-                if not isEntityInLobbyOrSpectating(c, plr) then
+                if withinDist and not isEntityInLobbyOrSpectating(c, plr) then
                     totalCount = totalCount + 1
                     if isSurvivorBot(c) then
                         botCount = botCount + 1
@@ -13455,7 +13568,7 @@ local function evaluateCatchBotIgnore(myChar)
     return shouldIgnore, totalCount, botCount, humanCount
 end
 
-local function findNearestSurvivor(ignoreBots)
+local function findNearestSurvivor(ignoreBots, maxDist)
     local myChar = player.Character
     local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
     if not myHrp then return nil end
@@ -13468,7 +13581,7 @@ local function findNearestSurvivor(ignoreBots)
             local hrp = c:FindFirstChild("HumanoidRootPart")
             if hrp then
                 local dist = (myHrp.Position - hrp.Position).Magnitude
-                if dist < bestDist then
+                if (not maxDist or dist < maxDist) and dist < bestDist then
                     bestDist = dist
                     bestTarget = c
                 end
@@ -13480,7 +13593,7 @@ local function findNearestSurvivor(ignoreBots)
 end
 
 -- Locates nearest downed/knocked survivor awaiting carry/hook
-local function findNearestDownedSurvivor(ignoreBots)
+local function findNearestDownedSurvivor(ignoreBots, maxDist)
     local myChar = player.Character
     local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
     if not myHrp then return nil end
@@ -13493,7 +13606,7 @@ local function findNearestDownedSurvivor(ignoreBots)
             local hrp = c:FindFirstChild("HumanoidRootPart")
             if hrp then
                 local dist = (myHrp.Position - hrp.Position).Magnitude
-                if dist < bestDist then
+                if (not maxDist or dist < maxDist) and dist < bestDist then
                     bestDist = dist
                     bestDowned = c
                 end
@@ -13720,11 +13833,17 @@ local function isEXTargetTrulyKnocked(char)
     return false
 end
 
--- Strict out-of-play check for EX target locking (hooked, carried, dead, escaped, or lobby)
-local function isEXTargetOutOfPlay(char)
+-- Strict out-of-play check for EX target locking (hooked, carried, dead, escaped, lobby, or >= 700 studs away)
+local function isEXTargetOutOfPlay(char, killerHrp)
     if not char or not char.Parent then return true end
     if char == player.Character then return true end
-    if not char:FindFirstChild("HumanoidRootPart") then return true end
+    local tHrp = char:FindFirstChild("HumanoidRootPart")
+    if not tHrp then return true end
+
+    local kHrp = killerHrp or (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+    if kHrp and (kHrp.Position - tHrp.Position).Magnitude >= EX_MAX_TARGET_DISTANCE then
+        return true
+    end
 
     if char:GetAttribute("IsDead") == true or char:GetAttribute("Sacrificed") == true
         or char:GetAttribute("Escaped") == true or char:GetAttribute("HasEscaped") == true then
@@ -14061,10 +14180,10 @@ updateKillerAim = function()
             local targetLockedEX = autoCatchEXEnabled
                 and target
                 and target.Parent
-                and not isEXTargetOutOfPlay(target)
+                and not isEXTargetOutOfPlay(target, myHrp)
                 and not isEXTargetTrulyKnocked(target)
             if not target or not target.Parent or (not targetLockedEX and not isSurvivorValidTarget(target)) then
-                local nearest, nDist = findNearestSurvivor(ignoreBots)
+                local nearest, nDist = findNearestSurvivor(ignoreBots, autoCatchEXEnabled and EX_MAX_TARGET_DISTANCE or nil)
                 if nearest then
                     target = nearest
                     currentKillerTarget = nearest
@@ -15169,9 +15288,9 @@ local function runAutoCatchEXSession(thisSession)
                 return
             end
 
-            -- 3. EX Upright Target Velocity-Intercept Lock (strict: stays glued until genuinely knocked down or out of play)
+            -- 3. EX Upright Target Velocity-Intercept Lock (strict: stays glued until genuinely knocked down, out of play, or >= 700 studs away)
             local target = exActiveTarget
-            if not target or not target.Parent or isEXTargetOutOfPlay(target) or isEXTargetTrulyKnocked(target) or isKillerCarrying(myChar) then
+            if not target or not target.Parent or isEXTargetOutOfPlay(target, myHrp) or isEXTargetTrulyKnocked(target) or isKillerCarrying(myChar) then
                 exGluedStartTime = 0
                 exLastSamplePos = nil
                 exMeasuredFrameVel = nil
@@ -15228,6 +15347,19 @@ local function runAutoCatchEXSession(thisSession)
                     return
                 end
 
+                -- Never operate in Lobby / Post-match end screen (role monitor will also switch Auto Catch EX off)
+                if isEntityInLobbyOrSpectating(myChar, player)
+                    or (vdESPState and vdESPState.hasGlobalMatchEnded and vdESPState.hasGlobalMatchEnded()) then
+                    exActiveTarget = nil
+                    exHoldHookPart = nil
+                    exHoldBodyChar = nil
+                    currentKillerTarget = nil
+                    lockedCatchSurvivor = nil
+                    setKillerChaseCollision(myChar, true)
+                    task.wait(0.15)
+                    return
+                end
+
                 -- Reset per-round latches whenever Killer character respawns / changes match
                 if ex.trackedCatchChar ~= myChar then
                     ex.trackedCatchChar = myChar
@@ -15245,10 +15377,10 @@ local function runAutoCatchEXSession(thisSession)
                     ex.postKnockPauseUntil = 0
                 end
 
-                -- Check if 5+ targets are detected with at least one bot (if so, ignore all bots this round)
+                -- Check if 5+ targets are detected with at least one bot (within < 700 studs; if so, ignore all bots this round)
                 if not ex.botsIgnoredThisRound and (tick() - ex.lastBotCheckTime) >= 0.25 then
                     ex.lastBotCheckTime = tick()
-                    local shouldIgnore, totalCount, botCount = evaluateCatchBotIgnore(myChar)
+                    local shouldIgnore, totalCount, botCount = evaluateCatchBotIgnore(myChar, EX_MAX_TARGET_DISTANCE)
                     if shouldIgnore then
                         ex.botsIgnoredThisRound = true
                         catchBotsIgnoredActive = true
@@ -15267,12 +15399,12 @@ local function runAutoCatchEXSession(thisSession)
                 end
 
                 -- ====================================================
-                -- PRIORITY 1: KNOCK DOWN ALL SURVIVORS FIRST
-                -- Strict Target Lock: never switches away until lockedCatchSurvivor is truly knocked down (or out of play)
+                -- PRIORITY 1: KNOCK DOWN ALL SURVIVORS (< 700 STUDS) FIRST
+                -- Strict Target Lock: never switches away until lockedCatchSurvivor is truly knocked down (or out of play / >= 700 studs)
                 -- ====================================================
                 if lockedCatchSurvivor then
                     if (ex.botsIgnoredThisRound and isSurvivorBot(lockedCatchSurvivor))
-                        or isEXTargetOutOfPlay(lockedCatchSurvivor)
+                        or isEXTargetOutOfPlay(lockedCatchSurvivor, myHrp)
                         or isEXTargetTrulyKnocked(lockedCatchSurvivor) then
                         lockedCatchSurvivor = nil
                         resetExTargetHitTracking(nil)
@@ -15280,7 +15412,7 @@ local function runAutoCatchEXSession(thisSession)
                 end
 
                 if not lockedCatchSurvivor then
-                    local uprightSurvivor = findNearestSurvivor(ex.botsIgnoredThisRound)
+                    local uprightSurvivor = findNearestSurvivor(ex.botsIgnoredThisRound, EX_MAX_TARGET_DISTANCE)
                     if uprightSurvivor then
                         lockedCatchSurvivor = uprightSurvivor
                         exGluedStartTime = 0
@@ -15356,7 +15488,17 @@ local function runAutoCatchEXSession(thisSession)
                             if remotes.Carry and remotes.Carry:FindFirstChild("DropSurvivorEvent") then
                                 pcall(function() remotes.Carry.DropSurvivorEvent:FireServer() end)
                             end
-                            task.wait(0.0001)
+                            local dropDeadline = tick() + 0.30
+                            local nextDropFire = tick() + 0.12
+                            while tick() < dropDeadline and isKillerCarrying(myChar) and checkCatchActive() do
+                                if tick() >= nextDropFire then
+                                    nextDropFire = tick() + 0.12
+                                    if remotes.Carry and remotes.Carry:FindFirstChild("DropSurvivorEvent") then
+                                        pcall(function() remotes.Carry.DropSurvivorEvent:FireServer() end)
+                                    end
+                                end
+                                task.wait(0.02)
+                            end
                             if not isKillerCarrying(myChar) then
                                 lockedHookPart = nil
                                 lockedHookCF = nil
@@ -15491,7 +15633,7 @@ local function runAutoCatchEXSession(thisSession)
                 -- Post-All-Knockdown Stop (0 - 6s configurable via slider, default 3s) before picking up & hooking
                 if ex.sawUprightThisWave and not ex.postKnockPauseDone then
                     local liveDur = math.clamp(tonumber(exPostKnockWaitDuration) or 0, 0, 6)
-                    local hasTargetToHook = isKillerCarrying(myChar) or (findNearestDownedSurvivor(ex.botsIgnoredThisRound) ~= nil)
+                    local hasTargetToHook = isKillerCarrying(myChar) or (findNearestDownedSurvivor(ex.botsIgnoredThisRound, EX_MAX_TARGET_DISTANCE) ~= nil)
                     if liveDur > 0 and hasTargetToHook then
                         local now = tick()
                         if not exPostKnockPauseActive then
@@ -15546,7 +15688,7 @@ local function runAutoCatchEXSession(thisSession)
                         local function hasRevivedDuringHook()
                             if (tick() - lastHookReviveCheck) >= 0.04 then
                                 lastHookReviveCheck = tick()
-                                return findNearestSurvivor(ex.botsIgnoredThisRound) ~= nil
+                                return findNearestSurvivor(ex.botsIgnoredThisRound, EX_MAX_TARGET_DISTANCE) ~= nil
                             end
                             return false
                         end
@@ -15644,10 +15786,12 @@ local function runAutoCatchEXSession(thisSession)
                 lockedHookCF = nil
 
                 -- ----------------------------------------------------
-                -- STEP B: NOT CARRYING -> PICK UP KNOCKED SURVIVOR WITH STATUS CHECK
+                -- STEP B: NOT CARRYING -> PICK UP KNOCKED SURVIVOR (< 700 STUDS) WITH STATUS CHECK
                 -- ----------------------------------------------------
-                if not currentCarryTarget or (ex.botsIgnoredThisRound and isSurvivorBot(currentCarryTarget)) or not isSurvivorDowned(currentCarryTarget) then
-                    currentCarryTarget = findNearestDownedSurvivor(ex.botsIgnoredThisRound)
+                local carryHrp = currentCarryTarget and currentCarryTarget:FindFirstChild("HumanoidRootPart")
+                local carryOutOfRange = carryHrp and ((myHrp.Position - carryHrp.Position).Magnitude >= EX_MAX_TARGET_DISTANCE)
+                if not currentCarryTarget or carryOutOfRange or (ex.botsIgnoredThisRound and isSurvivorBot(currentCarryTarget)) or not isSurvivorDowned(currentCarryTarget) then
+                    currentCarryTarget = findNearestDownedSurvivor(ex.botsIgnoredThisRound, EX_MAX_TARGET_DISTANCE)
                 end
 
                 if currentCarryTarget and currentCarryTarget:FindFirstChild("HumanoidRootPart") then
@@ -15669,7 +15813,7 @@ local function runAutoCatchEXSession(thisSession)
                     local function hasRevivedDuringPickup()
                         if (tick() - lastPickupReviveCheck) >= 0.04 then
                             lastPickupReviveCheck = tick()
-                            return findNearestSurvivor(ex.botsIgnoredThisRound) ~= nil
+                            return findNearestSurvivor(ex.botsIgnoredThisRound, EX_MAX_TARGET_DISTANCE) ~= nil
                         end
                         return false
                     end
