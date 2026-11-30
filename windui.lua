@@ -10768,16 +10768,35 @@ at:Destroy()
 end
 
 local function calculateSectionTargetHeight()
-local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/am.UIScale))
-local contentH = math.max(at.Outline.Content.AbsoluteSize.Y, at.Outline.Content.UIListLayout.AbsoluteContentSize.Y)/am.UIScale
+local uiScale = (type(am.UIScale)=="number" and am.UIScale>0) and am.UIScale or 1
+local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/uiScale))
+local contentH = math.max(at.Outline.Content.AbsoluteSize.Y, at.Outline.Content.UIListLayout.AbsoluteContentSize.Y)/uiScale
 local childrenH = 0
 for _, child in ipairs(at.Outline.Content:GetChildren()) do
 if child:IsA("GuiObject") and child.Visible then
-childrenH = childrenH + (child.AbsoluteSize.Y / am.UIScale) + (am.Tab.Gap or 8)
+local ch = child.AbsoluteSize.Y / uiScale
+if ch <= 0 and child.Size and child.Size.Y then
+ch = child.Size.Y.Offset
+end
+childrenH = childrenH + ch + ((am.Tab and am.Tab.Gap) or 8)
 end
 end
 contentH = math.max(contentH, childrenH)
-return math.ceil(headerH + contentH + 20)
+return math.ceil(headerH + contentH + 24)
+end
+
+function an.RefreshLayout(av)
+if an.Expandable and an.Opened then
+local uiScale = (type(am.UIScale)=="number" and am.UIScale>0) and am.UIScale or 1
+local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/uiScale))
+at.Outline.Content.Visible=true
+at.Outline.Content.Position=UDim2.new(0,0,0,headerH+10)
+at.AutomaticSize="None"
+at.Outline.ClipsDescendants = false
+local targetH = calculateSectionTargetHeight()
+at.Size=UDim2.new(at.Size.X.Scale,at.Size.X.Offset,0,targetH)
+ap.ImageLabel.Rotation=180
+end
 end
 
 function an.Open(av,aw)
@@ -10831,7 +10850,8 @@ function an.Close(av,aw)
 if an.Expandable then
 an.Opened=false
 at.Outline.ClipsDescendants = true
-local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/am.UIScale))
+local uiScale = (type(am.UIScale)=="number" and am.UIScale>0) and am.UIScale or 1
+local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/uiScale))
 local targetH = headerH
 if aw then
 at.Size=UDim2.new(
@@ -10884,10 +10904,16 @@ end)
 
 aa.AddSignal(at.Outline.Content.UIListLayout:GetPropertyChangedSignal"AbsoluteContentSize",function()
 if an.Opened then
-local targetH = calculateSectionTargetHeight()
-at.Size = UDim2.new(at.Size.X.Scale, at.Size.X.Offset, 0, targetH)
-at.Outline.ClipsDescendants = false
+an:RefreshLayout()
 end
+end)
+
+pcall(function()
+aa.AddSignal(at.Outline.Content:GetPropertyChangedSignal"AbsoluteSize",function()
+if an.Opened then
+an:RefreshLayout()
+end
+end)
 end)
 
 pcall(function()
@@ -10895,26 +10921,43 @@ aa.AddSignal(at.Outline.Content.ChildAdded, function()
 if an.Opened then
 task.defer(function()
 if an.Opened then
-local targetH = calculateSectionTargetHeight()
-at.Size = UDim2.new(at.Size.X.Scale, at.Size.X.Offset, 0, targetH)
-at.Outline.ClipsDescendants = false
+an:RefreshLayout()
 end
 end)
 end
 end)
 end)
 
+pcall(function()
+if am.Tab and am.Tab.UIElements and am.Tab.UIElements.ContainerFrameCanvas then
+aa.AddSignal(am.Tab.UIElements.ContainerFrameCanvas:GetPropertyChangedSignal"Visible", function()
+if am.Tab.UIElements.ContainerFrameCanvas.Visible and an.Opened then
+task.defer(function()
+if an.Opened then an:RefreshLayout() end
+end)
+task.delay(0.18, function()
+if an.Opened then an:RefreshLayout() end
+end)
+end
+end)
+end
+end)
+
 task.defer(function()
 at.Outline.Content.Visible=true
-local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/am.UIScale))
-if an.Expandable then
+local uiScale = (type(am.UIScale)=="number" and am.UIScale>0) and am.UIScale or 1
+local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/uiScale))
+if an.Expandable and not an.Opened then
 at.Size=UDim2.new(at.Size.X.Scale,at.Size.X.Offset,0,headerH)
 at.AutomaticSize="None"
 at.Outline.Top.Size=UDim2.new(1,0,0,(not as and an.HeaderSize or 0))
 at.Outline.Top.AutomaticSize=(not an.Expandable or as)and"Y"or"None"
 end
 if an.Opened then
-an:Open()
+an:Open(true)
+task.delay(0.12, function()
+if an.Opened then an:RefreshLayout() end
+end)
 else
 an:Close(true)
 end
@@ -12301,6 +12344,20 @@ as.AnchorPoint=Vector2.new(0,0.05)
 as.Visible=false
 end
 ao.Containers[aq].Visible=true
+pcall(function()
+local selTab = ao.Tabs[aq]
+if selTab and selTab.Elements then
+local function refreshOpenSections()
+for _, el in next, selTab.Elements do
+if el and el.__type == "Section" and el.Opened and type(el.RefreshLayout) == "function" then
+pcall(function() el:RefreshLayout() end)
+end
+end
+end
+task.defer(refreshOpenSections)
+task.delay(0.18, refreshOpenSections)
+end
+end)
 local ar=game:GetService"TweenService"
 
 local as=TweenInfo.new(0.15,Enum.EasingStyle.Quart,Enum.EasingDirection.Out)

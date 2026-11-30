@@ -123,7 +123,15 @@ local vdESPState = {
     testRollbackCount = 0,
     testHUDEnabled = false,
     testLabStatus = "IDLE",
-    testBurstReport = "None"
+    testBurstReport = "None",
+    unlockCameraAndMovement = nil,
+    stopGhostRepair = nil,
+    resolveGeneratorInstance = nil,
+    ghostDepthOffset = 7.0,
+    safeTeleportStep = 3.5,
+    fireDisableCollision = nil,
+    fireEnableCollision = nil,
+    fireChangeAttribute = nil
 }
 
 do
@@ -560,8 +568,9 @@ vdESPState.shutdownAllEXOnMatchEnd = function(notifyMsg)
     autoCatchEnabled = false
     catchSession = (catchSession or 0) + 1
     currentKillerTarget = nil
-    if unlockCameraAndMovement then
-        pcall(unlockCameraAndMovement)
+    local unlockFn = vdESPState and vdESPState.unlockCameraAndMovement
+    if unlockFn then
+        pcall(unlockFn)
     end
     if notifyMsg then
         pcall(function()
@@ -723,7 +732,11 @@ task.spawn(function()
                             palletSession = (palletSession or 0) + 1
                             parrySession = (parrySession or 0) + 1
                             dodgeSession = (dodgeSession or 0) + 1
-                            if ghostRepairEnabled then ghostRepairEnabled = false if stopGhostRepair then pcall(stopGhostRepair) end end
+                            if ghostRepairEnabled then
+                                ghostRepairEnabled = false
+                                local stopGR = vdESPState and vdESPState.stopGhostRepair
+                                if stopGR then pcall(stopGR) end
+                            end
                             if ghostRepairEXEnabled then ghostRepairEXEnabled = false if stopGhostRepairEX then pcall(stopGhostRepairEX) end end
                             autoRepairEnabled = false
                             autoDodgeEnabled = false
@@ -865,6 +878,10 @@ local function fireChangeAttribute(attrName, val)
         pcall(function() r:FireServer(attrName, val) end)
     end
 end
+
+vdESPState.fireDisableCollision = fireDisableCollision
+vdESPState.fireEnableCollision = fireEnableCollision
+vdESPState.fireChangeAttribute = fireChangeAttribute
 
 -- ============================================================
 -- CORE MATCH, ROLE & ENTITY RECOGNITION ENGINE
@@ -1424,6 +1441,7 @@ local function unlockCameraAndMovement()
         end
     end)
 end
+vdESPState.unlockCameraAndMovement = unlockCameraAndMovement
 
 local function cleanAllESPs()
     if cleanKillerESP then pcall(cleanKillerESP) end
@@ -1652,7 +1670,7 @@ pcall(function()
         if not floorY and vdESPState.findFloorYBelow then
             floorY = vdESPState.findFloorYBelow(pt.Position.X, pt.Position.Y, pt.Position.Z, genModel)
         end
-        local depth = desiredBelowPt or math.clamp(tonumber(ghostDepthOffset) or 7.0, 5.6, 7.6)
+        local depth = desiredBelowPt or math.clamp(tonumber(vdESPState and vdESPState.ghostDepthOffset) or 7.0, 5.6, 7.6)
         local desiredY = pt.Position.Y - depth
         -- Only apply floorY burial clamp when floorY is the actual floor under the generator (not a lower basement/void raycast hit)
         if floorY and floorY <= (pt.Position.Y - 0.5) and floorY >= (pt.Position.Y - 4.6) then
@@ -1846,7 +1864,7 @@ pcall(function()
 
         -- Tier 3: Server-synced discrete 17-stud underground hops (0.24s) with strict subCeilingY & real-time Killer steering
         curPos = myHrp.Position
-        local subDepth = math.clamp(math.max(tonumber(ghostDepthOffset) or 7.0, 6.4), 6.4, 8.8)
+        local subDepth = math.clamp(math.max(tonumber(vdESPState and vdESPState.ghostDepthOffset) or 7.0, 6.4), 6.4, 8.8)
         local initFloorY = (setCollisionFalse and vdESPState.findFloorYBelow) and vdESPState.findFloorYBelow(curPos.X, curPos.Y + 6.0, curPos.Z, nil) or nil
         local subStartY = initFloorY and math.min(curPos.Y, initFloorY - subDepth) or math.min(curPos.Y, targetPos.Y)
         local subCeilingY = setCollisionFalse and (math.max(subStartY, targetPos.Y) + 0.35) or math.huge
@@ -3069,6 +3087,7 @@ end
 -- ============================================================
 -- 3. AUTOMATIC PERFECT SKILL CHECK & NO SKILL CHECK ENGINE
 -- ============================================================
+do
 local perfectSkillcheckEnabled = true
 autoSkillCheckEnabled = true
 local noSkillCheckEnabled = false
@@ -3420,6 +3439,7 @@ local function resolveGeneratorInstance(point, fallbackModel)
 
     return fallbackModel or (point and point.Parent)
 end
+vdESPState.resolveGeneratorInstance = resolveGeneratorInstance
 
 -- Helper to locate active Generator and GeneratorPoint context
 local function findActiveRepairContext()
@@ -4044,6 +4064,14 @@ local noSkillcheckToggle = V_ObjectiveSection:Toggle({
 hookSkillCheckRemotes()
 if perfectSkillcheckEnabled or noSkillCheckEnabled then
     startSkillcheckWatcher()
+end
+end
+
+local function resolveGeneratorInstance(point, fallbackModel)
+    if vdESPState and vdESPState.resolveGeneratorInstance then
+        return vdESPState.resolveGeneratorInstance(point, fallbackModel)
+    end
+    return fallbackModel or (point and point.Parent)
 end
 
 
@@ -4974,6 +5002,7 @@ V_ObjectiveSection:Slider({
     },
     Callback = function(val)
         safeTeleportStep = tonumber(val) or 3.5
+        if vdESPState then vdESPState.safeTeleportStep = safeTeleportStep end
     end
 })
 
@@ -5236,6 +5265,7 @@ local function stopGhostRepair()
     end)
     unlockCameraAndMovement()
 end
+vdESPState.stopGhostRepair = stopGhostRepair
 
 local function findNextUnfinishedGeneratorGhost()
     local myChar = player.Character
@@ -6573,16 +6603,18 @@ pcall(function()
     local sawMultiGensLeft = false
     local engineRunning = false
     local lastExitNotifyTick = 0
-    local lastGuiScanTick = 0
-    local cachedGuiFixedGens = 0
-    local activeMarkerHighlight = nil
-    local cachedExitGates = {}
-    local lastGateCacheTick = 0
-    local lastGateFallbackTick = 0
-    local lastGenFallbackTick4C = 0
-    local cachedFixedStatus = 0
-    local cachedTotalGens = 0
-    local lastFixedCheckTick = 0
+    local leverCache = {
+        lastGuiScanTick = 0,
+        cachedGuiFixedGens = 0,
+        activeMarkerHighlight = nil,
+        cachedExitGates = {},
+        lastGateCacheTick = 0,
+        lastGateFallbackTick = 0,
+        lastGenFallbackTick4C = 0,
+        cachedFixedStatus = 0,
+        cachedTotalGens = 0,
+        lastFixedCheckTick = 0
+    }
 
     local function isAnyLeverExitEnabled()
         return vdESPState and (vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and scriptRunning
@@ -6597,9 +6629,9 @@ pcall(function()
     end
 
     local function clearMarker()
-        if activeMarkerHighlight then
-            pcall(function() activeMarkerHighlight:Destroy() end)
-            activeMarkerHighlight = nil
+        if leverCache.activeMarkerHighlight then
+            pcall(function() leverCache.activeMarkerHighlight:Destroy() end)
+            leverCache.activeMarkerHighlight = nil
         end
     end
 
@@ -6620,9 +6652,9 @@ pcall(function()
             hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
             hl.Adornee = adornee
             hl.Parent = adornee
-            activeMarkerHighlight = hl
+            leverCache.activeMarkerHighlight = hl
         else
-            activeMarkerHighlight = hl
+            leverCache.activeMarkerHighlight = hl
             if hl.FillColor ~= fillCol then
                 hl.FillColor = fillCol
                 hl.OutlineColor = outCol
@@ -6700,8 +6732,8 @@ pcall(function()
     end
 
     local function getFixedGeneratorStatus(myChar, forceRefresh)
-        if not forceRefresh and (tick() - lastFixedCheckTick) < 0.8 and (not vdESPState or not vdESPState.autoLeverEXWantsPriority) then
-            return cachedFixedStatus, cachedTotalGens
+        if not forceRefresh and (tick() - leverCache.lastFixedCheckTick) < 0.8 and (not vdESPState or not vdESPState.autoLeverEXWantsPriority) then
+            return leverCache.cachedFixedStatus, leverCache.cachedTotalGens
         end
         local uniqueGens = {}
         local genList = {}
@@ -6740,8 +6772,8 @@ pcall(function()
             end
         end
 
-        if #genList == 0 and (tick() - lastGenFallbackTick4C) >= 5.0 then
-            lastGenFallbackTick4C = tick()
+        if #genList == 0 and (tick() - leverCache.lastGenFallbackTick4C) >= 5.0 then
+            leverCache.lastGenFallbackTick4C = tick()
             for _, obj in ipairs(workspace:GetDescendants()) do
                 if obj:IsA("BasePart") and (obj.Name == "RepairPoint" or obj.Name == "GeneratorPoint") then
                     addGen(obj)
@@ -6801,9 +6833,9 @@ pcall(function()
         end
 
         -- Lightweight PlayerGui HUD scan (at most twice per second) for late toggles
-        if (tick() - lastGuiScanTick) >= 0.5 then
-            lastGuiScanTick = tick()
-            cachedGuiFixedGens = 0
+        if (tick() - leverCache.lastGuiScanTick) >= 0.5 then
+            leverCache.lastGuiScanTick = tick()
+            leverCache.cachedGuiFixedGens = 0
             pcall(function()
                 local pg = localPlayer and localPlayer:FindFirstChild("PlayerGui")
                 if not pg then return end
@@ -6814,33 +6846,33 @@ pcall(function()
                             if desc:IsA("TextLabel") and desc.Visible and type(desc.Text) == "string" and #desc.Text > 0 and #desc.Text <= 80 then
                                 local txt = desc.Text:lower()
                                 if txt:find("power") and (txt:find("exit") or txt:find("gate")) then
-                                    cachedGuiFixedGens = 5
+                                    leverCache.cachedGuiFixedGens = 5
                                     break
                                 elseif txt:find("exit gates") and (txt:find("open") or txt:find("escape") or txt:find("powered")) then
-                                    cachedGuiFixedGens = 5
+                                    leverCache.cachedGuiFixedGens = 5
                                     break
                                 elseif txt:find("0 generator") or txt:find("0 gen") then
-                                    cachedGuiFixedGens = 5
+                                    leverCache.cachedGuiFixedGens = 5
                                     break
                                 elseif txt:find("1 generator") or txt:find("1 gen") then
                                     if #genList >= 5 or sawMultiGensLeft then
-                                        cachedGuiFixedGens = math.max(cachedGuiFixedGens, 4)
+                                        leverCache.cachedGuiFixedGens = math.max(leverCache.cachedGuiFixedGens, 4)
                                     end
                                 end
                             end
                         end
                     end
-                    if cachedGuiFixedGens >= 5 then break end
+                    if leverCache.cachedGuiFixedGens >= 5 then break end
                 end
             end)
         end
-        if cachedGuiFixedGens > fixed then
-            fixed = cachedGuiFixedGens
+        if leverCache.cachedGuiFixedGens > fixed then
+            fixed = leverCache.cachedGuiFixedGens
         end
 
-        cachedFixedStatus = fixed
-        cachedTotalGens = #genList
-        lastFixedCheckTick = tick()
+        leverCache.cachedFixedStatus = fixed
+        leverCache.cachedTotalGens = #genList
+        leverCache.lastFixedCheckTick = tick()
         return fixed, #genList
     end
 
@@ -7142,16 +7174,16 @@ pcall(function()
     end
 
     local function collectExitLevers(myChar, forceRefresh)
-        if not forceRefresh and #cachedExitGates > 0 and (tick() - lastGateCacheTick) < 1.5 then
+        if not forceRefresh and #leverCache.cachedExitGates > 0 and (tick() - leverCache.lastGateCacheTick) < 1.5 then
             local allValid = true
-            for _, g in ipairs(cachedExitGates) do
+            for _, g in ipairs(leverCache.cachedExitGates) do
                 if not g.point or not g.point.Parent then
                     allValid = false
                     break
                 end
             end
             if allValid then
-                return cachedExitGates
+                return leverCache.cachedExitGates
             end
         end
         local byModel = {}
@@ -7320,8 +7352,8 @@ pcall(function()
             end
         end
 
-        if #ordered == 0 and (tick() - lastGateFallbackTick) >= 5.0 then
-            lastGateFallbackTick = tick()
+        if #ordered == 0 and (tick() - leverCache.lastGateFallbackTick) >= 5.0 then
+            leverCache.lastGateFallbackTick = tick()
             for _, desc in ipairs(workspace:GetDescendants()) do
                 if desc:IsA("ProximityPrompt") then
                     local txt = ((desc.ObjectText or "") .. " " .. (desc.ActionText or "") .. " " .. (desc.Parent and desc.Parent.Name or "")):lower()
@@ -7337,8 +7369,8 @@ pcall(function()
             end
         end
 
-        cachedExitGates = ordered
-        lastGateCacheTick = tick()
+        leverCache.cachedExitGates = ordered
+        leverCache.lastGateCacheTick = tick()
         return ordered
     end
 
@@ -7792,13 +7824,13 @@ pcall(function()
                         initialDoorCenter = {}
                         gateWasEnabledPrompt = {}
                         savedPromptState = {}
-                        cachedExitGates = {}
-                        lastGateCacheTick = 0
-                        lastGateFallbackTick = 0
-                        lastGenFallbackTick4C = 0
-                        cachedFixedStatus = 0
-                        cachedTotalGens = 0
-                        lastFixedCheckTick = 0
+                        leverCache.cachedExitGates = {}
+                        leverCache.lastGateCacheTick = 0
+                        leverCache.lastGateFallbackTick = 0
+                        leverCache.lastGenFallbackTick4C = 0
+                        leverCache.cachedFixedStatus = 0
+                        leverCache.cachedTotalGens = 0
+                        leverCache.lastFixedCheckTick = 0
                         unreadyLockoutUntil = 0
                         sawMultiGensLeft = false
                         escapetimeTriggeredTick = 0
@@ -8493,6 +8525,7 @@ V_ObjectiveSection:Slider({
     },
     Callback = function(v)
         ghostDepthOffset = tonumber(v) or 7.0
+        if vdESPState then vdESPState.ghostDepthOffset = ghostDepthOffset end
     end
 })
 
@@ -10458,6 +10491,7 @@ end)
 -- 8. AUTO SAVE SURVIVOR & RESCUE TEAM ENGINE
 -- ============================================================
 autoSaveEnabled = false
+do
 local rescueTravelMode = "Safe Teleport"
 local selectedHookedTeammateLabel = nil
 local rescueDropdownRef = nil
@@ -10882,6 +10916,7 @@ V_RescueSection:Toggle({
         end)
     end
 })
+end
 
 -- ============================================================
 -- RESCUE FRIEND EX (INSTANT UNDERGROUND UNHOOK SYSTEM)
@@ -12814,6 +12849,10 @@ V_ServerRemotesSection = ViolenceTab:Section({
     Title = "Server Remotes & Attribute Exploits"
 })
 
+local fireDisableCollision = function() if vdESPState and vdESPState.fireDisableCollision then vdESPState.fireDisableCollision() end end
+local fireEnableCollision = function() if vdESPState and vdESPState.fireEnableCollision then vdESPState.fireEnableCollision() end end
+local fireChangeAttribute = function(attrName, val) if vdESPState and vdESPState.fireChangeAttribute then vdESPState.fireChangeAttribute(attrName, val) end end
+
 local serverDisableCollisionEnabled = false
 local serverCrouchEnabled = false
 local serverSpeedboostEnabled = false
@@ -13215,6 +13254,9 @@ local lastKillerHitTime = 0
 local currentKillerTarget = nil
 local killerAimConn = nil
 local catchBotsIgnoredActive = false
+local killerSafeTeleportStep = 3.5
+local VirtualInputManager = nil
+pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
 
 -- (Helpers isKillerCarrying, isKillerStunnedOrLocked, and isSurvivorParryingOrShielded defined globally at top)
 
@@ -14124,7 +14166,7 @@ local function travelToTargetLocation(targetPos, stopReach, activeCheck)
 
     elseif killerTravelMode == "Safe Teleport" then
         startTravelNoClip()
-        local step = math.clamp(safeTeleportStep or 3.5, 1.0, 6.0)
+        local step = math.clamp((vdESPState and vdESPState.safeTeleportStep) or killerSafeTeleportStep or 3.5, 1.0, 6.0)
         local fromPos = myHrp.Position
         local toDest = (targetPos - fromPos)
         local totalDist = toDest.Magnitude
@@ -14551,7 +14593,8 @@ local function getAliveSurvivorLabels()
     return labels
 end
 
-local initialSurvivorLabels = getAliveSurvivorLabels()
+local okSurvivorLabels, fetchedSurvivorLabels = pcall(getAliveSurvivorLabels)
+local initialSurvivorLabels = (okSurvivorLabels and type(fetchedSurvivorLabels) == "table" and #fetchedSurvivorLabels > 0) and fetchedSurvivorLabels or { "No Survivors Found" }
 survivorDropdownRef = V_KillerSection:Dropdown({
     Title = "Select Survivor (Teleport Target)",
     Description = "Choose an active survivor from the match to teleport to",
@@ -14901,15 +14944,6 @@ local function runAutoCatchEXSession(thisSession)
         local lockedHookPart = nil
         local lockedHookCF = nil
         local currentCarryTarget = nil
-        local pickupAttempts = 0
-        local lastNotificationPhase = nil
-        local trackedCatchChar = nil
-        local botsIgnoredThisRound = false
-        local lastBotCheckTime = 0
-        local exSawUprightThisWave = false
-        local exPostKnockPauseDone = false
-        local exPostKnockPauseStart = 0
-        local exPostKnockPauseUntil = 0
 
         -- EX Heartbeat Velocity-Intercept & Carry/Hook Tracking State
         local exHeartbeatConn = nil
@@ -14920,41 +14954,51 @@ local function runAutoCatchEXSession(thisSession)
         local exHoldHookCF = nil
         local exHoldBodyChar = nil
         local exGluedStartTime = 0
-        local exLastSwingStartTime = 0
         local exLastSamplePos = nil
         local exLastSampleTime = 0
         local exMeasuredFrameVel = nil
         local exStationaryAngleIdx = 0
-        local exTargetLockHP = nil
-        local exLastDamageTime = 0
 
-        -- EX 3-Failed-Hit Pause & Same-Target Retry State
+        local ex = {
+            pickupAttempts = 0,
+            lastNotificationPhase = nil,
+            trackedCatchChar = nil,
+            botsIgnoredThisRound = false,
+            lastBotCheckTime = 0,
+            sawUprightThisWave = false,
+            postKnockPauseDone = false,
+            postKnockPauseStart = 0,
+            postKnockPauseUntil = 0,
+            lastSwingStartTime = 0,
+            targetLockHP = nil,
+            lastDamageTime = 0,
+            failPauseUntil = 0,
+            failPauseStart = 0,
+            lastCountedHitTime = 0,
+            afterAttackCooldownUntil = 0,
+            serverAttackLock = false,
+            serverAttackLockUntil = 0,
+            pendingFallbackSwingAt = 0,
+            prevIsAttacking = false,
+            curSwingCounted = false,
+            swingEndedAt = 0
+        }
         local exTargetFailHits = 0
-        local exFailPauseUntil = 0
-        local exFailPauseStart = 0
-        local exLastCountedHitTime = 0
-        local exAfterAttackCooldownUntil = 0
-        local exServerAttackLock = false
-        local exServerAttackLockUntil = 0
-        local exPendingFallbackSwingAt = 0
-        local exPrevIsAttacking = false
-        local exCurSwingCounted = false
-        local exSwingEndedAt = 0
 
         local function resetExTargetHitTracking(targetModel)
             exTargetFailHits = 0
             exFailPauseActive = false
-            exFailPauseUntil = 0
-            exFailPauseStart = 0
-            exLastCountedHitTime = 0
-            exAfterAttackCooldownUntil = 0
-            exPendingFallbackSwingAt = 0
-            exPrevIsAttacking = false
-            exCurSwingCounted = false
-            exSwingEndedAt = 0
+            ex.failPauseUntil = 0
+            ex.failPauseStart = 0
+            ex.lastCountedHitTime = 0
+            ex.afterAttackCooldownUntil = 0
+            ex.pendingFallbackSwingAt = 0
+            ex.prevIsAttacking = false
+            ex.curSwingCounted = false
+            ex.swingEndedAt = 0
             local sHumInit = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
-            exTargetLockHP = sHumInit and sHumInit.Health or 100
-            exLastDamageTime = tick()
+            ex.targetLockHP = sHumInit and sHumInit.Health or 100
+            ex.lastDamageTime = tick()
         end
 
         local function triggerExFailPause()
@@ -14965,19 +15009,19 @@ local function runAutoCatchEXSession(thisSession)
             local dur = math.clamp(tonumber(exFailPauseDuration) or 0, 0, 3)
             if dur <= 0 then
                 exTargetFailHits = 0
-                exPendingFallbackSwingAt = 0
+                ex.pendingFallbackSwingAt = 0
                 return
             end
             exFailPauseActive = true
-            exFailPauseStart = tick()
-            exFailPauseUntil = exFailPauseStart + dur
+            ex.failPauseStart = tick()
+            ex.failPauseUntil = ex.failPauseStart + dur
             exActiveTarget = nil
             exGluedStartTime = 0
             exLastSamplePos = nil
             exMeasuredFrameVel = nil
-            exPendingFallbackSwingAt = 0
-            exCurSwingCounted = false
-            exSwingEndedAt = 0
+            ex.pendingFallbackSwingAt = 0
+            ex.curSwingCounted = false
+            ex.swingEndedAt = 0
             exTargetFailHits = 0
             if player.Character then
                 setKillerChaseCollision(player.Character, true)
@@ -14995,18 +15039,18 @@ local function runAutoCatchEXSession(thisSession)
                 return
             end
             local now = tick()
-            if exCurSwingCounted and (now - exLastCountedHitTime) < (dedupGap or 0.90) then
+            if ex.curSwingCounted and (now - ex.lastCountedHitTime) < (dedupGap or 0.90) then
                 if cooldownExt and cooldownExt > 0 then
-                    exAfterAttackCooldownUntil = math.max(exAfterAttackCooldownUntil, now + cooldownExt)
+                    ex.afterAttackCooldownUntil = math.max(ex.afterAttackCooldownUntil, now + cooldownExt)
                 end
                 return
             end
-            exCurSwingCounted = true
-            exSwingEndedAt = 0
-            exLastCountedHitTime = now
-            exPendingFallbackSwingAt = 0
+            ex.curSwingCounted = true
+            ex.swingEndedAt = 0
+            ex.lastCountedHitTime = now
+            ex.pendingFallbackSwingAt = 0
             if cooldownExt and cooldownExt > 0 then
-                exAfterAttackCooldownUntil = math.max(exAfterAttackCooldownUntil, now + cooldownExt)
+                ex.afterAttackCooldownUntil = math.max(ex.afterAttackCooldownUntil, now + cooldownExt)
             end
             exTargetFailHits = exTargetFailHits + 1
             if exTargetFailHits >= 3 then
@@ -15035,15 +15079,15 @@ local function runAutoCatchEXSession(thisSession)
             exLastSamplePos = nil
             exMeasuredFrameVel = nil
             exStationaryAngleIdx = 0
-            exTargetLockHP = nil
+            ex.targetLockHP = nil
             exFailPauseActive = false
-            exFailPauseUntil = 0
+            ex.failPauseUntil = 0
             exTargetFailHits = 0
             exPostKnockPauseActive = false
-            exPostKnockPauseStart = 0
-            exPostKnockPauseUntil = 0
-            exPostKnockPauseDone = false
-            exSawUprightThisWave = false
+            ex.postKnockPauseStart = 0
+            ex.postKnockPauseUntil = 0
+            ex.postKnockPauseDone = false
+            ex.sawUprightThisWave = false
             if player.Character then
                 setKillerChaseCollision(player.Character, true)
             end
@@ -15059,7 +15103,7 @@ local function runAutoCatchEXSession(thisSession)
                         if not lockedCatchSurvivor or isEXTargetOutOfPlay(lockedCatchSurvivor) or isEXTargetTrulyKnocked(lockedCatchSurvivor) then
                             return
                         end
-                        if exGluedStartTime == 0 and (tick() - exLastSwingStartTime) > 1.5 then
+                        if exGluedStartTime == 0 and (tick() - ex.lastSwingStartTime) > 1.5 then
                             return
                         end
                         registerExHitAttempt(0.35, (isHit == true) and 2.5 or 1.3)
@@ -15069,8 +15113,8 @@ local function runAutoCatchEXSession(thisSession)
                 if attackLockRemote and attackLockRemote:IsA("RemoteEvent") then
                     exAttackLockConn = attackLockRemote.OnClientEvent:Connect(function(locked)
                         if type(locked) == "boolean" then
-                            exServerAttackLock = locked
-                            exServerAttackLockUntil = locked and (tick() + 3.2) or 0
+                            ex.serverAttackLock = locked
+                            ex.serverAttackLockUntil = locked and (tick() + 3.2) or 0
                         end
                     end)
                 end
@@ -15185,28 +15229,28 @@ local function runAutoCatchEXSession(thisSession)
                 end
 
                 -- Reset per-round latches whenever Killer character respawns / changes match
-                if trackedCatchChar ~= myChar then
-                    trackedCatchChar = myChar
-                    botsIgnoredThisRound = false
+                if ex.trackedCatchChar ~= myChar then
+                    ex.trackedCatchChar = myChar
+                    ex.botsIgnoredThisRound = false
                     catchBotsIgnoredActive = false
-                    lastBotCheckTime = 0
+                    ex.lastBotCheckTime = 0
                     lockedCatchSurvivor = nil
                     lockedHookPart = nil
                     lockedHookCF = nil
                     currentCarryTarget = nil
-                    exSawUprightThisWave = false
-                    exPostKnockPauseDone = false
+                    ex.sawUprightThisWave = false
+                    ex.postKnockPauseDone = false
                     exPostKnockPauseActive = false
-                    exPostKnockPauseStart = 0
-                    exPostKnockPauseUntil = 0
+                    ex.postKnockPauseStart = 0
+                    ex.postKnockPauseUntil = 0
                 end
 
                 -- Check if 5+ targets are detected with at least one bot (if so, ignore all bots this round)
-                if not botsIgnoredThisRound and (tick() - lastBotCheckTime) >= 0.25 then
-                    lastBotCheckTime = tick()
+                if not ex.botsIgnoredThisRound and (tick() - ex.lastBotCheckTime) >= 0.25 then
+                    ex.lastBotCheckTime = tick()
                     local shouldIgnore, totalCount, botCount = evaluateCatchBotIgnore(myChar)
                     if shouldIgnore then
-                        botsIgnoredThisRound = true
+                        ex.botsIgnoredThisRound = true
                         catchBotsIgnoredActive = true
                         if lockedCatchSurvivor and isSurvivorBot(lockedCatchSurvivor) then
                             lockedCatchSurvivor = nil
@@ -15227,7 +15271,7 @@ local function runAutoCatchEXSession(thisSession)
                 -- Strict Target Lock: never switches away until lockedCatchSurvivor is truly knocked down (or out of play)
                 -- ====================================================
                 if lockedCatchSurvivor then
-                    if (botsIgnoredThisRound and isSurvivorBot(lockedCatchSurvivor))
+                    if (ex.botsIgnoredThisRound and isSurvivorBot(lockedCatchSurvivor))
                         or isEXTargetOutOfPlay(lockedCatchSurvivor)
                         or isEXTargetTrulyKnocked(lockedCatchSurvivor) then
                         lockedCatchSurvivor = nil
@@ -15236,7 +15280,7 @@ local function runAutoCatchEXSession(thisSession)
                 end
 
                 if not lockedCatchSurvivor then
-                    local uprightSurvivor = findNearestSurvivor(botsIgnoredThisRound)
+                    local uprightSurvivor = findNearestSurvivor(ex.botsIgnoredThisRound)
                     if uprightSurvivor then
                         lockedCatchSurvivor = uprightSurvivor
                         exGluedStartTime = 0
@@ -15248,11 +15292,11 @@ local function runAutoCatchEXSession(thisSession)
                 end
 
                 if lockedCatchSurvivor and lockedCatchSurvivor:FindFirstChild("HumanoidRootPart") then
-                    exSawUprightThisWave = true
-                    exPostKnockPauseDone = false
+                    ex.sawUprightThisWave = true
+                    ex.postKnockPauseDone = false
                     exPostKnockPauseActive = false
-                    exPostKnockPauseStart = 0
-                    exPostKnockPauseUntil = 0
+                    ex.postKnockPauseStart = 0
+                    ex.postKnockPauseUntil = 0
                     exHoldHookPart = nil
                     exHoldBodyChar = nil
 
@@ -15260,21 +15304,21 @@ local function runAutoCatchEXSession(thisSession)
                     if exFailPauseActive then
                         local now = tick()
                         local liveDur = math.clamp(tonumber(exFailPauseDuration) or 0, 0, 3)
-                        local effectiveUntil = math.min(exFailPauseUntil, exFailPauseStart + liveDur)
+                        local effectiveUntil = math.min(ex.failPauseUntil, ex.failPauseStart + liveDur)
                         if liveDur <= 0 or now >= effectiveUntil then
                             exFailPauseActive = false
-                            exFailPauseUntil = 0
-                            exFailPauseStart = 0
+                            ex.failPauseUntil = 0
+                            ex.failPauseStart = 0
                             exTargetFailHits = 0
-                            exPendingFallbackSwingAt = 0
-                            exCurSwingCounted = false
-                            exSwingEndedAt = 0
-                            exAfterAttackCooldownUntil = 0
-                            exServerAttackLock = false
+                            ex.pendingFallbackSwingAt = 0
+                            ex.curSwingCounted = false
+                            ex.swingEndedAt = 0
+                            ex.afterAttackCooldownUntil = 0
+                            ex.serverAttackLock = false
                             exGluedStartTime = 0
                             exLastSamplePos = nil
                             exMeasuredFrameVel = nil
-                            exLastDamageTime = tick()
+                            ex.lastDamageTime = tick()
                         else
                             exActiveTarget = nil
                             exGluedStartTime = 0
@@ -15324,12 +15368,12 @@ local function runAutoCatchEXSession(thisSession)
                     end
 
                     currentCarryTarget = nil
-                    pickupAttempts = 0
+                    ex.pickupAttempts = 0
 
                     unlockKillerMotion(myChar, myHrp)
 
-                    if lastNotificationPhase ~= "hunting" then
-                        lastNotificationPhase = "hunting"
+                    if ex.lastNotificationPhase ~= "hunting" then
+                        ex.lastNotificationPhase = "hunting"
                         WindUI:Notify({
                             Title = "⚡ EX Sure-Hit Hunting",
                             Content = "Velocity-intercept lock active on target until knockdown...",
@@ -15343,12 +15387,12 @@ local function runAutoCatchEXSession(thisSession)
                     -- Track damage progress on stationary targets & count landed damage hits cleanly
                     local sHum = lockedCatchSurvivor:FindFirstChildOfClass("Humanoid")
                     local curHP = sHum and sHum.Health or 100
-                    if exTargetLockHP == nil then
-                        exTargetLockHP = curHP
-                        exLastDamageTime = tick()
-                    elseif curHP < exTargetLockHP then
-                        exTargetLockHP = curHP
-                        exLastDamageTime = tick()
+                    if ex.targetLockHP == nil then
+                        ex.targetLockHP = curHP
+                        ex.lastDamageTime = tick()
+                    elseif curHP < ex.targetLockHP then
+                        ex.targetLockHP = curHP
+                        ex.lastDamageTime = tick()
                         exStationaryAngleIdx = 0
                         registerExHitAttempt(0.40, 2.3)
                         if exFailPauseActive then
@@ -15377,9 +15421,9 @@ local function runAutoCatchEXSession(thisSession)
                     end
 
                     -- Rotate angle & step closer if stationary target took no damage after 0.28s
-                    if isStationary and exGluedStartTime > 0 and (tick() - exGluedStartTime) >= 0.065 and (tick() - exLastDamageTime) >= 0.28 then
+                    if isStationary and exGluedStartTime > 0 and (tick() - exGluedStartTime) >= 0.065 and (tick() - ex.lastDamageTime) >= 0.28 then
                         exStationaryAngleIdx = (exStationaryAngleIdx + 1) % 8
-                        exLastDamageTime = tick()
+                        ex.lastDamageTime = tick()
                         local rotCF = computeInterceptCFrame(sHrp, exMeasuredFrameVel, lockedCatchSurvivor, exStationaryAngleIdx)
                         myHrp.CFrame = rotCF
                         myHrp.AssemblyLinearVelocity = Vector3.zero
@@ -15391,43 +15435,43 @@ local function runAutoCatchEXSession(thisSession)
                     if exGluedStartTime > 0 and (tick() - exGluedStartTime) >= settleThreshold then
                         if not isKillerStunnedOrLocked(myChar) then
                             local now = tick()
-                            if exServerAttackLock and exServerAttackLockUntil > 0 and now > exServerAttackLockUntil then
-                                exServerAttackLock = false
+                            if ex.serverAttackLock and ex.serverAttackLockUntil > 0 and now > ex.serverAttackLockUntil then
+                                ex.serverAttackLock = false
                             end
 
                             local isAttackingNow = myChar:GetAttribute("isAttacking") == true or myChar:GetAttribute("isLunging") == true
-                            if isAttackingNow and not exPrevIsAttacking then
-                                exCurSwingCounted = false
-                                exSwingEndedAt = 0
-                            elseif not isAttackingNow and exPrevIsAttacking then
-                                if not exCurSwingCounted then
-                                    exSwingEndedAt = now
+                            if isAttackingNow and not ex.prevIsAttacking then
+                                ex.curSwingCounted = false
+                                ex.swingEndedAt = 0
+                            elseif not isAttackingNow and ex.prevIsAttacking then
+                                if not ex.curSwingCounted then
+                                    ex.swingEndedAt = now
                                 end
-                            elseif not isAttackingNow and exSwingEndedAt > 0 and (now - exSwingEndedAt) >= 0.10 then
+                            elseif not isAttackingNow and ex.swingEndedAt > 0 and (now - ex.swingEndedAt) >= 0.10 then
                                 registerExHitAttempt(0.45, 0.9)
-                                exSwingEndedAt = 0
+                                ex.swingEndedAt = 0
                                 if exFailPauseActive then
-                                    exPrevIsAttacking = false
+                                    ex.prevIsAttacking = false
                                     return
                                 end
                             end
-                            exPrevIsAttacking = isAttackingNow
+                            ex.prevIsAttacking = isAttackingNow
 
                             local includeLunge = (not isStationary) or (exStationaryAngleIdx % 2 == 1)
                             if (now - lastKillerHitTime) >= 0.12 then
                                 executeKillerHitEX(lockedCatchSurvivor, true, exMeasuredFrameVel, exStationaryAngleIdx, includeLunge)
                                 lastKillerHitTime = now
-                                exLastSwingStartTime = now
-                                if exPendingFallbackSwingAt == 0 then
-                                    exPendingFallbackSwingAt = now
-                                elseif not exServerAttackLock and not isAttackingNow and exSwingEndedAt == 0 and now >= exAfterAttackCooldownUntil and (now - exPendingFallbackSwingAt) >= 0.60 then
+                                ex.lastSwingStartTime = now
+                                if ex.pendingFallbackSwingAt == 0 then
+                                    ex.pendingFallbackSwingAt = now
+                                elseif not ex.serverAttackLock and not isAttackingNow and ex.swingEndedAt == 0 and now >= ex.afterAttackCooldownUntil and (now - ex.pendingFallbackSwingAt) >= 0.60 then
                                     registerExHitAttempt(0.55, 0)
-                                    exPendingFallbackSwingAt = now
+                                    ex.pendingFallbackSwingAt = now
                                     if exFailPauseActive then
                                         return
                                     end
                                 end
-                            elseif (now - exLastSwingStartTime) <= 0.12 or isAttackingNow then
+                            elseif (now - ex.lastSwingStartTime) <= 0.12 or isAttackingNow then
                                 executeKillerHitEX(lockedCatchSurvivor, false, exMeasuredFrameVel, exStationaryAngleIdx, includeLunge)
                             end
                         end
@@ -15445,31 +15489,31 @@ local function runAutoCatchEXSession(thisSession)
                 setKillerChaseCollision(myChar, true)
 
                 -- Post-All-Knockdown Stop (0 - 6s configurable via slider, default 3s) before picking up & hooking
-                if exSawUprightThisWave and not exPostKnockPauseDone then
+                if ex.sawUprightThisWave and not ex.postKnockPauseDone then
                     local liveDur = math.clamp(tonumber(exPostKnockWaitDuration) or 0, 0, 6)
-                    local hasTargetToHook = isKillerCarrying(myChar) or (findNearestDownedSurvivor(botsIgnoredThisRound) ~= nil)
+                    local hasTargetToHook = isKillerCarrying(myChar) or (findNearestDownedSurvivor(ex.botsIgnoredThisRound) ~= nil)
                     if liveDur > 0 and hasTargetToHook then
                         local now = tick()
                         if not exPostKnockPauseActive then
                             exPostKnockPauseActive = true
-                            exPostKnockPauseStart = now
-                            exPostKnockPauseUntil = now + liveDur
+                            ex.postKnockPauseStart = now
+                            ex.postKnockPauseUntil = now + liveDur
                             WindUI:Notify({
                                 Title = "⏸️ All Survivors Knocked",
                                 Content = string.format("Stopping %.1fs before picking up & hooking survivors...", liveDur),
                                 Duration = math.clamp(liveDur, 1.2, 3.0)
                             })
                         end
-                        local effectiveUntil = math.min(exPostKnockPauseUntil, exPostKnockPauseStart + liveDur)
+                        local effectiveUntil = math.min(ex.postKnockPauseUntil, ex.postKnockPauseStart + liveDur)
                         if now < effectiveUntil then
                             task.wait(0.01)
                             return
                         end
                     end
                     exPostKnockPauseActive = false
-                    exPostKnockPauseDone = true
-                    exPostKnockPauseStart = 0
-                    exPostKnockPauseUntil = 0
+                    ex.postKnockPauseDone = true
+                    ex.postKnockPauseStart = 0
+                    ex.postKnockPauseUntil = 0
                 end
 
                 -- ----------------------------------------------------
@@ -15486,8 +15530,8 @@ local function runAutoCatchEXSession(thisSession)
 
                     local hookPart = lockedHookPart
                     if hookPart and hookPart.Parent then
-                        if lastNotificationPhase ~= "hooking" then
-                            lastNotificationPhase = "hooking"
+                        if ex.lastNotificationPhase ~= "hooking" then
+                            ex.lastNotificationPhase = "hooking"
                             WindUI:Notify({ Title = "🪝 Hooking Survivor", Content = "Locked onto hook — hanging carried survivor...", Duration = 1.5 })
                         end
 
@@ -15502,7 +15546,7 @@ local function runAutoCatchEXSession(thisSession)
                         local function hasRevivedDuringHook()
                             if (tick() - lastHookReviveCheck) >= 0.04 then
                                 lastHookReviveCheck = tick()
-                                return findNearestSurvivor(botsIgnoredThisRound) ~= nil
+                                return findNearestSurvivor(ex.botsIgnoredThisRound) ~= nil
                             end
                             return false
                         end
@@ -15602,16 +15646,16 @@ local function runAutoCatchEXSession(thisSession)
                 -- ----------------------------------------------------
                 -- STEP B: NOT CARRYING -> PICK UP KNOCKED SURVIVOR WITH STATUS CHECK
                 -- ----------------------------------------------------
-                if not currentCarryTarget or (botsIgnoredThisRound and isSurvivorBot(currentCarryTarget)) or not isSurvivorDowned(currentCarryTarget) then
-                    currentCarryTarget = findNearestDownedSurvivor(botsIgnoredThisRound)
+                if not currentCarryTarget or (ex.botsIgnoredThisRound and isSurvivorBot(currentCarryTarget)) or not isSurvivorDowned(currentCarryTarget) then
+                    currentCarryTarget = findNearestDownedSurvivor(ex.botsIgnoredThisRound)
                 end
 
                 if currentCarryTarget and currentCarryTarget:FindFirstChild("HumanoidRootPart") then
                     currentKillerTarget = currentCarryTarget
                     local dHrp = currentCarryTarget.HumanoidRootPart
 
-                    if lastNotificationPhase ~= "pickup" then
-                        lastNotificationPhase = "pickup"
+                    if ex.lastNotificationPhase ~= "pickup" then
+                        ex.lastNotificationPhase = "pickup"
                         WindUI:Notify({ Title = "🎒 Picking Up Survivor", Content = "Approaching knocked body to carry...", Duration = 1.5 })
                     end
 
@@ -15625,7 +15669,7 @@ local function runAutoCatchEXSession(thisSession)
                     local function hasRevivedDuringPickup()
                         if (tick() - lastPickupReviveCheck) >= 0.04 then
                             lastPickupReviveCheck = tick()
-                            return findNearestSurvivor(botsIgnoredThisRound) ~= nil
+                            return findNearestSurvivor(ex.botsIgnoredThisRound) ~= nil
                         end
                         return false
                     end
@@ -15693,9 +15737,9 @@ local function runAutoCatchEXSession(thisSession)
 
                     if isPickedUp then
                         WindUI:Notify({ Title = "🎒 Body Picked Up!", Content = "Confirmed! Transporting to nearest hook...", Duration = 1.5 })
-                        pickupAttempts = 0
+                        ex.pickupAttempts = 0
                     elseif not isKillerStunnedOrLocked(myChar) then
-                        pickupAttempts = pickupAttempts + 1
+                        ex.pickupAttempts = ex.pickupAttempts + 1
                     end
                     return
                 end
@@ -15710,13 +15754,13 @@ local function runAutoCatchEXSession(thisSession)
                 lockedHookPart = nil
                 lockedHookCF = nil
                 currentCarryTarget = nil
-                exSawUprightThisWave = false
-                exPostKnockPauseDone = false
+                ex.sawUprightThisWave = false
+                ex.postKnockPauseDone = false
                 exPostKnockPauseActive = false
-                exPostKnockPauseStart = 0
-                exPostKnockPauseUntil = 0
-                if lastNotificationPhase ~= "complete" then
-                    lastNotificationPhase = "complete"
+                ex.postKnockPauseStart = 0
+                ex.postKnockPauseUntil = 0
+                if ex.lastNotificationPhase ~= "complete" then
+                    ex.lastNotificationPhase = "complete"
                     WindUI:Notify({ Title = "✅ All Survivors Secured", Content = "All survivors knocked down & hooked! Monitoring for revives...", Duration = 2.5 })
                 end
                 task.wait(0.01)
@@ -16166,5 +16210,17 @@ V_KillerSection:Slider({
         exPostKnockWaitDuration = math.clamp(tonumber(val) or 3, 0, 6)
     end
 })
+
+-- Ensure Killer section expands cleanly to full height after tab / mobile layout initialization
+pcall(function()
+    if V_KillerSection and type(V_KillerSection.RefreshLayout) == "function" then
+        task.defer(function()
+            pcall(function() V_KillerSection:RefreshLayout() end)
+        end)
+        task.delay(0.25, function()
+            pcall(function() V_KillerSection:RefreshLayout() end)
+        end)
+    end
+end)
 
 end
