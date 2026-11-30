@@ -54,10 +54,19 @@ local vdESPState = {
     ghostRepairEXToggle = nil,
     autoRoleESPEnabled = true,
     autoSurvivorEXEnabled = true,
+    autoKillerEXEnabled = true,
+    autoCatchToggle = nil,
+    autoCatchEXToggle = nil,
     hookESPEnabled = false,
     cleanHookESP = nil,
     lastAppliedRole = nil,
     lastAppliedEXRole = nil,
+    lastAppliedKillerRole = nil,
+    matchActiveRole = nil,
+    matchFinishedHandled = false,
+    matchStartTime = 0,
+    killerSawLivingSurvivor = false,
+    killerNoSurvivorsSince = 0,
     autoFleeEnabled = false,
     autoFleeDistance = 100,
     autoFleeMode = "Underground In-Place (D12/S17)",
@@ -308,12 +317,101 @@ isPlayerKiller = checkPlayerKillerStatus
 autoRoleAdaptEnabled = false -- Default to false so it NEVER disables active user toggles
 local lastDetectedRole = nil
 
+vdESPState.hasGlobalMatchEnded = function()
+    for _, root in ipairs({ workspace, ReplicatedStorage }) do
+        if root then
+            for _, attr in ipairs({ "GameOver", "MatchOver", "MatchEnded", "RoundEnded", "GameEnded", "RoundOver", "InLobby", "Lobby" }) do
+                if root:GetAttribute(attr) == true then
+                    return true
+                end
+            end
+            for _, stAttr in ipairs({ "State", "GameState", "RoundState", "MatchState", "Phase" }) do
+                local val = root:GetAttribute(stAttr)
+                if type(val) == "string" then
+                    local low = val:lower()
+                    if low == "lobby" or low == "ended" or low == "gameover" or low == "results" or low == "intermission" or low == "postgame" then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg then
+        for _, gui in ipairs(pg:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Enabled then
+                local gLow = gui.Name:lower()
+                if not gLow:find("windui") and not gLow:find("skillcheck") and not gLow:find("riel") then
+                    if gLow:find("matchresult") or gLow:find("endscreen") or gLow:find("postgame") or gLow:find("gameover")
+                        or gLow:find("roundover") or gLow:find("roundend") or gLow:find("matchend") or gLow:find("results") then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+vdESPState.countLivingMatchSurvivors = function()
+    local living = 0
+    local counted = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player then
+            local c = plr.Character
+            if c and c.Parent and c:IsDescendantOf(workspace) and not counted[c] then
+                counted[c] = true
+                local hum = c:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0
+                    and c:GetAttribute("IsDead") ~= true
+                    and c:GetAttribute("Sacrificed") ~= true
+                    and c:GetAttribute("HasEscaped") ~= true
+                    and c:GetAttribute("Escaped") ~= true
+                    and (not CollectionService or not CollectionService:HasTag(c, "Killer"))
+                    and (not isEntityInLobbyOrSpectating or not isEntityInLobbyOrSpectating(c, plr)) then
+                    living = living + 1
+                end
+            end
+        end
+    end
+    if CollectionService then
+        for _, tagName in ipairs({ "SurvivorBot", "Survivor" }) do
+            pcall(function()
+                for _, c in ipairs(CollectionService:GetTagged(tagName)) do
+                    if c:IsA("Model") and c ~= player.Character and c:IsDescendantOf(workspace) and not counted[c] then
+                        counted[c] = true
+                        local hum = c:FindFirstChildOfClass("Humanoid")
+                        local ownerPlr = Players:GetPlayerFromCharacter(c)
+                        if ownerPlr ~= player and hum and hum.Health > 0
+                            and c:GetAttribute("IsDead") ~= true
+                            and c:GetAttribute("Sacrificed") ~= true
+                            and c:GetAttribute("HasEscaped") ~= true
+                            and c:GetAttribute("Escaped") ~= true
+                            and (not isEntityInLobbyOrSpectating or not isEntityInLobbyOrSpectating(c, ownerPlr)) then
+                            living = living + 1
+                        end
+                    end
+                end
+            end)
+        end
+    end
+    return living
+end
+
 vdESPState.detectRole = function()
     local myChar = player.Character
     if not myChar or not myChar.Parent or not myChar:FindFirstChild("HumanoidRootPart") then
         return "Lobby"
     end
+    local myHum = myChar:FindFirstChildOfClass("Humanoid")
+    if myHum and myHum.Health <= 0 then
+        return "Lobby"
+    end
     if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player) then
+        return "Lobby"
+    end
+    if vdESPState.hasGlobalMatchEnded() then
         return "Lobby"
     end
     if player.Team then
@@ -328,6 +426,12 @@ vdESPState.detectRole = function()
         if rLower == "lobby" or rLower:find("spectat") then
             return "Lobby"
         end
+    end
+
+    local hasMap = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
+    local hasGens = CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0
+    if not hasMap and not hasGens then
+        return "Lobby"
     end
 
     -- Use pure game-state Killer check so ESP never gets tricked by stray toggles or SelectedKiller
@@ -352,10 +456,7 @@ vdESPState.detectRole = function()
     if myChar:GetAttribute("isRepairing") ~= nil or myChar:GetAttribute("isHealing") ~= nil or myChar:GetAttribute("HookCount") ~= nil then
         return "Survivor"
     end
-    if workspace:FindFirstChild("Map") or workspace:FindFirstChild("map") then
-        return "Survivor"
-    end
-    if CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0 then
+    if hasMap or hasGens then
         return "Survivor"
     end
 
@@ -390,10 +491,10 @@ vdESPState.applyRoleESPs = function(role)
 end
 
 vdESPState.applyRoleSurvivorEX = function(role)
-    if not (vdESPState.fleeKnockEXToggle and vdESPState.autoFleeToggle and vdESPState.rescueEXToggle and vdESPState.autoLeverEXToggle and vdESPState.ghostRepairEXToggle) then
-        return false
-    end
     if role == "Survivor" then
+        if not (vdESPState.fleeKnockEXToggle and vdESPState.autoFleeToggle and vdESPState.rescueEXToggle and vdESPState.autoLeverEXToggle and vdESPState.ghostRepairEXToggle) then
+            return false
+        end
         vdESPState.setToggleSafe(vdESPState.fleeKnockEXToggle, true)
         vdESPState.setToggleSafe(vdESPState.autoFleeToggle, true)
         vdESPState.setToggleSafe(vdESPState.rescueEXToggle, true)
@@ -403,18 +504,69 @@ vdESPState.applyRoleSurvivorEX = function(role)
         end
         vdESPState.setToggleSafe(vdESPState.ghostRepairEXToggle, true)
         return true
-    elseif role == "Killer" then
+    else
         vdESPState.setToggleSafe(vdESPState.ghostRepairEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoLeverEXToggle, false)
-        if vdESPState.autoExitEXToggle then
-            vdESPState.setToggleSafe(vdESPState.autoExitEXToggle, false)
-        end
+        vdESPState.setToggleSafe(vdESPState.autoExitEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.rescueEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoFleeToggle, false)
         vdESPState.setToggleSafe(vdESPState.fleeKnockEXToggle, false)
         return true
     end
-    return false
+end
+
+vdESPState.applyRoleKillerEX = function(role)
+    if not vdESPState.autoCatchEXToggle then
+        return false
+    end
+    if role == "Killer" then
+        vdESPState.setToggleSafe(vdESPState.autoCatchEXToggle, true)
+        return true
+    else
+        vdESPState.setToggleSafe(vdESPState.autoCatchEXToggle, false)
+        vdESPState.setToggleSafe(vdESPState.autoCatchToggle, false)
+        return true
+    end
+end
+
+vdESPState.shutdownAllEXOnMatchEnd = function(notifyMsg)
+    vdESPState.applyRoleSurvivorEX("Lobby")
+    vdESPState.applyRoleKillerEX("Lobby")
+
+    -- Hard-stop fallback states in case any session started before toggles linked
+    ghostRepairEXEnabled = false
+    ghostRepairEXSession = (ghostRepairEXSession or 0) + 1
+    if stopGhostRepairEX then pcall(stopGhostRepairEX) end
+    vdESPState.autoFleeEnabled = false
+    vdESPState.autoFleeBlocking = false
+    vdESPState.autoFleeHoldPos = nil
+    vdESPState.autoFleeSession = (vdESPState.autoFleeSession or 0) + 1
+    vdESPState.fleeKnockEXEnabled = false
+    vdESPState.fleeKnockEXBlocking = false
+    vdESPState.fleeKnockHoldPos = nil
+    vdESPState.fleeKnockEXSession = (vdESPState.fleeKnockEXSession or 0) + 1
+    vdESPState.rescueEXEnabled = false
+    vdESPState.rescueEXHoldPos = nil
+    vdESPState.rescueEXWantsPriority = false
+    vdESPState.rescueEXSession = (vdESPState.rescueEXSession or 0) + 1
+    vdESPState.autoLeverEXEnabled = false
+    vdESPState.autoExitEXEnabled = false
+    vdESPState.autoLeverEXHoldPos = nil
+    vdESPState.autoLeverEXWantsPriority = false
+    vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
+
+    autoCatchEXEnabled = false
+    autoCatchEnabled = false
+    catchSession = (catchSession or 0) + 1
+    currentKillerTarget = nil
+    if unlockCameraAndMovement then
+        pcall(unlockCameraAndMovement)
+    end
+    if notifyMsg then
+        pcall(function()
+            WindUI:Notify({ Title = "🏁 Match Finished", Content = notifyMsg, Duration = 3 })
+        end)
+    end
 end
 
 V_RoleSection:Toggle({
@@ -431,12 +583,24 @@ V_RoleSection:Toggle({
 
 V_RoleSection:Toggle({
     Title = "Auto Survivor EX",
-    Description = "Automatically activates all Survivor EX features when role is Survivor (disables when Killer)",
+    Description = "Automatically activates all Survivor EX features when Survivor and turns them OFF when match ends or Killer",
     Default = true,
     Callback = function(v)
         vdESPState.autoSurvivorEXEnabled = v
         if v then
             vdESPState.lastAppliedEXRole = nil
+        end
+    end
+})
+
+V_RoleSection:Toggle({
+    Title = "Auto Killer Catch EX",
+    Description = "Automatically enables Auto Catch EX when playing Killer and turns it OFF when match finishes",
+    Default = true,
+    Callback = function(v)
+        vdESPState.autoKillerEXEnabled = v
+        if v then
+            vdESPState.lastAppliedKillerRole = nil
         end
     end
 })
@@ -450,30 +614,87 @@ V_RoleSection:Toggle({
     end
 })
 
--- Background Auto-Role & Auto-ESP Monitor Thread (runs every 0.5 seconds)
+-- Background Auto-Role, Match-Finish Shutdown & Auto-ESP Monitor Thread (runs every 0.5 seconds)
 task.spawn(function()
     while scriptRunning do
         pcall(function()
             if not scriptRunning then return end
 
-            if vdESPState.autoRoleESPEnabled or vdESPState.autoSurvivorEXEnabled then
-                local matchRole = vdESPState.detectRole()
-                if matchRole == "Lobby" then
-                    if vdESPState.autoRoleESPEnabled then
-                        vdESPState.lastAppliedRole = nil
-                    end
-                    if vdESPState.autoSurvivorEXEnabled then
-                        vdESPState.lastAppliedEXRole = nil
-                    end
+            local matchRole = vdESPState.detectRole()
+            if matchRole == "Lobby" then
+                if vdESPState.matchActiveRole ~= nil and not vdESPState.matchFinishedHandled then
+                    local prevRole = vdESPState.matchActiveRole
+                    vdESPState.matchActiveRole = nil
+                    vdESPState.matchFinishedHandled = false
+                    vdESPState.lastAppliedRole = nil
+                    vdESPState.lastAppliedEXRole = nil
+                    vdESPState.lastAppliedKillerRole = nil
+                    vdESPState.killerSawLivingSurvivor = false
+                    vdESPState.killerNoSurvivorsSince = 0
+                    vdESPState.shutdownAllEXOnMatchEnd(
+                        (prevRole == "Killer") and "Match finished! Auto Catch EX turned OFF." or "Match finished! All Survivor EX turned OFF."
+                    )
                 else
+                    vdESPState.matchFinishedHandled = false
+                    vdESPState.lastAppliedRole = nil
+                    vdESPState.lastAppliedEXRole = nil
+                    vdESPState.lastAppliedKillerRole = nil
+                    vdESPState.killerSawLivingSurvivor = false
+                    vdESPState.killerNoSurvivorsSince = 0
+                end
+            else
+                if not vdESPState.matchFinishedHandled then
+                    if vdESPState.matchActiveRole ~= matchRole then
+                        vdESPState.matchActiveRole = matchRole
+                        vdESPState.matchStartTime = tick()
+                        vdESPState.killerSawLivingSurvivor = false
+                        vdESPState.killerNoSurvivorsSince = 0
+                    end
+
                     if vdESPState.autoRoleESPEnabled and matchRole ~= vdESPState.lastAppliedRole then
                         if vdESPState.applyRoleESPs(matchRole) then
                             vdESPState.lastAppliedRole = matchRole
                         end
                     end
-                    if vdESPState.autoSurvivorEXEnabled and matchRole ~= vdESPState.lastAppliedEXRole then
-                        if vdESPState.applyRoleSurvivorEX(matchRole) then
-                            vdESPState.lastAppliedEXRole = matchRole
+
+                    if matchRole == "Survivor" then
+                        if vdESPState.autoSurvivorEXEnabled and vdESPState.lastAppliedEXRole ~= "Survivor" then
+                            if vdESPState.applyRoleSurvivorEX("Survivor") then
+                                vdESPState.lastAppliedEXRole = "Survivor"
+                            end
+                        end
+                        if vdESPState.lastAppliedKillerRole ~= "Survivor" then
+                            if vdESPState.applyRoleKillerEX("Survivor") then
+                                vdESPState.lastAppliedKillerRole = "Survivor"
+                            end
+                        end
+                    elseif matchRole == "Killer" then
+                        if vdESPState.lastAppliedEXRole ~= "Killer" then
+                            if vdESPState.applyRoleSurvivorEX("Killer") then
+                                vdESPState.lastAppliedEXRole = "Killer"
+                            end
+                        end
+                        if vdESPState.autoKillerEXEnabled and vdESPState.lastAppliedKillerRole ~= "Killer" then
+                            if vdESPState.applyRoleKillerEX("Killer") then
+                                vdESPState.lastAppliedKillerRole = "Killer"
+                            end
+                        end
+
+                        -- Detect Killer match finish when all living survivors are gone (dead/sacrificed/escaped)
+                        local livingCount = vdESPState.countLivingMatchSurvivors()
+                        if livingCount > 0 then
+                            vdESPState.killerSawLivingSurvivor = true
+                            vdESPState.killerNoSurvivorsSince = 0
+                        elseif vdESPState.killerSawLivingSurvivor and (tick() - (vdESPState.matchStartTime or 0)) >= 5.0 then
+                            if vdESPState.killerNoSurvivorsSince == 0 then
+                                vdESPState.killerNoSurvivorsSince = tick()
+                            elseif (tick() - vdESPState.killerNoSurvivorsSince) >= 2.2 then
+                                vdESPState.matchFinishedHandled = true
+                                vdESPState.matchActiveRole = nil
+                                vdESPState.lastAppliedKillerRole = nil
+                                vdESPState.lastAppliedEXRole = nil
+                                vdESPState.shutdownAllEXOnMatchEnd("All survivors finished! Auto Catch EX turned OFF.")
+                            end
                         end
                     end
                 end
@@ -664,16 +885,23 @@ isEntityInLobbyOrSpectating = function(char, plr)
     plr = plr or (char and Players:GetPlayerFromCharacter(char))
 
     if plr then
-        if plr:GetAttribute("InLobby") == true or plr:GetAttribute("Lobby") == true then
+        if plr:GetAttribute("InLobby") == true or plr:GetAttribute("Lobby") == true
+            or plr:GetAttribute("Spectating") == true or plr:GetAttribute("Spectator") == true then
             return true
         end
-        if plr:GetAttribute("IsDead") == true or plr:GetAttribute("HasEscaped") == true or plr:GetAttribute("Escaped") == true then
+        if plr:GetAttribute("IsDead") == true or plr:GetAttribute("Sacrificed") == true
+            or plr:GetAttribute("HasEscaped") == true or plr:GetAttribute("Escaped") == true then
             return true
         end
     end
 
     if char then
-        if char:GetAttribute("InLobby") == true or char:GetAttribute("Lobby") == true then
+        if char:GetAttribute("InLobby") == true or char:GetAttribute("Lobby") == true
+            or char:GetAttribute("Spectating") == true or char:GetAttribute("Spectator") == true then
+            return true
+        end
+        if char:GetAttribute("IsDead") == true or char:GetAttribute("Sacrificed") == true
+            or char:GetAttribute("HasEscaped") == true or char:GetAttribute("Escaped") == true then
             return true
         end
         local lobby = workspace:FindFirstChild("Lobby")
@@ -1227,6 +1455,11 @@ local function onMatchOrCharacterReset()
     if vdESPState then
         vdESPState.lastAppliedRole = nil
         vdESPState.lastAppliedEXRole = nil
+        vdESPState.lastAppliedKillerRole = nil
+        vdESPState.matchActiveRole = nil
+        vdESPState.matchFinishedHandled = false
+        vdESPState.killerSawLivingSurvivor = false
+        vdESPState.killerNoSurvivorsSince = 0
         vdESPState.autoFleeBlocking = false
         vdESPState.autoFleePauseUntil = 0
         vdESPState.autoFleeHoldPos = nil
@@ -1249,7 +1482,10 @@ local function onMatchOrCharacterReset()
     lastCapturedGenModel = nil
     lastCapturedGenPoint = nil
     lastCapturedHealRequestId = nil
-    unlockCameraAndMovement()
+    if unlockCameraAndMovement then unlockCameraAndMovement() end
+    if vdESPState and vdESPState.detectRole and vdESPState.detectRole() == "Lobby" and vdESPState.shutdownAllEXOnMatchEnd then
+        vdESPState.shutdownAllEXOnMatchEnd(nil)
+    end
 end
 
 -- Shared Anti-Cheat Bypass, Underground Micro-Transit & Safe Map Ground Utilities
@@ -15442,7 +15678,7 @@ local function runAutoCatchEXSession(thisSession)
 end
 
 -- Standard Auto Catch Survivor (Reverted cleanly to v1.02 baseline)
-V_KillerSection:Toggle({
+vdESPState.autoCatchToggle = V_KillerSection:Toggle({
     Title = "Auto Catch Survivor",
     Description = "Lock spam teleport to survivor & hit, take body immediately, and put on hook",
     Default = false,
@@ -15802,7 +16038,7 @@ V_KillerSection:Toggle({
     end
 })
 
-V_KillerSection:Toggle({
+vdESPState.autoCatchEXToggle = V_KillerSection:Toggle({
     Title = "Auto Catch EX",
     Description = "Experimental: Heartbeat velocity-intercept & LungeDetect sure-hit + strict target & hook lock",
     Default = false,
