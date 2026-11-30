@@ -89,6 +89,8 @@ local vdESPState = {
     autoLeverEXPaused = false,
     autoLeverEXWantsPriority = false,
     autoLeverEXToggle = nil,
+    autoExitEXEnabled = true,
+    autoExitEXToggle = nil,
     isLocalCaptured = nil,
     setMovementBypass = nil,
     microTransitTo = nil,
@@ -396,11 +398,17 @@ vdESPState.applyRoleSurvivorEX = function(role)
         vdESPState.setToggleSafe(vdESPState.autoFleeToggle, true)
         vdESPState.setToggleSafe(vdESPState.rescueEXToggle, true)
         vdESPState.setToggleSafe(vdESPState.autoLeverEXToggle, true)
+        if vdESPState.autoExitEXToggle then
+            vdESPState.setToggleSafe(vdESPState.autoExitEXToggle, true)
+        end
         vdESPState.setToggleSafe(vdESPState.ghostRepairEXToggle, true)
         return true
     elseif role == "Killer" then
         vdESPState.setToggleSafe(vdESPState.ghostRepairEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoLeverEXToggle, false)
+        if vdESPState.autoExitEXToggle then
+            vdESPState.setToggleSafe(vdESPState.autoExitEXToggle, false)
+        end
         vdESPState.setToggleSafe(vdESPState.rescueEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoFleeToggle, false)
         vdESPState.setToggleSafe(vdESPState.fleeKnockEXToggle, false)
@@ -476,7 +484,7 @@ task.spawn(function()
                 if autoCatchEnabled or autoCatchEXEnabled or autoAimSurvivorEnabled or autoHitSurvivorEnabled or autoHookSurvivorEnabled then
                     -- Killer automation is actively in use
                     lastDetectedRole = "Killer"
-                elseif autoRepairEnabled or ghostRepairEnabled or ghostRepairEXEnabled or autoPalletEnabled or autoParryEnabled or autoDodgeEnabled or autoSaveEnabled or (vdESPState and (vdESPState.autoFleeEnabled or vdESPState.rescueEXEnabled or vdESPState.fleeKnockEXEnabled or vdESPState.autoLeverEXEnabled)) then
+                elseif autoRepairEnabled or ghostRepairEnabled or ghostRepairEXEnabled or autoPalletEnabled or autoParryEnabled or autoDodgeEnabled or autoSaveEnabled or (vdESPState and (vdESPState.autoFleeEnabled or vdESPState.rescueEXEnabled or vdESPState.fleeKnockEXEnabled or vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled)) then
                     -- Survivor automation is actively in use
                     lastDetectedRole = "Survivor"
                 else
@@ -514,6 +522,7 @@ task.spawn(function()
                                 vdESPState.rescueEXWantsPriority = false
                                 vdESPState.rescueEXSession = (vdESPState.rescueEXSession or 0) + 1
                                 vdESPState.autoLeverEXEnabled = false
+                                vdESPState.autoExitEXEnabled = false
                                 vdESPState.autoLeverEXHoldPos = nil
                                 vdESPState.autoLeverEXPaused = false
                                 vdESPState.autoLeverEXWantsPriority = false
@@ -1358,7 +1367,7 @@ pcall(function()
                 local stillNeeded = noClipEnabled
                     or (ghostRepairEXEnabled and not vdESPState.ghostEXPaused)
                     or (vdESPState.rescueEXEnabled and not vdESPState.rescueEXPaused)
-                    or (vdESPState.autoLeverEXEnabled and not vdESPState.autoLeverEXPaused)
+                    or ((vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and not vdESPState.autoLeverEXPaused and (vdESPState.autoLeverEXHoldPos ~= nil or vdESPState.autoLeverEXWantsPriority))
                     or (vdESPState.autoFleeHoldPos ~= nil)
                     or (vdESPState.fleeKnockHoldPos ~= nil)
                     or (vdESPState.testUndergroundEnabled == true)
@@ -5657,7 +5666,7 @@ local function startGhostRepairEXThread()
         if vdESPState.rescueEXEnabled and (vdESPState.rescueEXWantsPriority or (not vdESPState.rescueEXPaused and vdESPState.rescueEXHoldPos ~= nil)) then
             return true
         end
-        if vdESPState.autoLeverEXEnabled and (vdESPState.autoLeverEXWantsPriority or (not vdESPState.autoLeverEXPaused and vdESPState.autoLeverEXHoldPos ~= nil)) then
+        if (vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and (vdESPState.autoLeverEXWantsPriority or (not vdESPState.autoLeverEXPaused and vdESPState.autoLeverEXHoldPos ~= nil)) then
             return true
         end
         return false
@@ -5720,7 +5729,7 @@ local function startGhostRepairEXThread()
             return (vdESPState.fleeKnockEXEnabled and vdESPState.fleeKnockEXBlocking)
                 or (vdESPState.autoFleeEnabled and (vdESPState.autoFleeBlocking or vdESPState.autoFleeHoldPos ~= nil))
                 or (vdESPState.rescueEXEnabled and (vdESPState.rescueEXWantsPriority or (not vdESPState.rescueEXPaused and vdESPState.rescueEXHoldPos ~= nil)))
-                or (vdESPState.autoLeverEXEnabled and (vdESPState.autoLeverEXWantsPriority or (not vdESPState.autoLeverEXPaused and vdESPState.autoLeverEXHoldPos ~= nil)))
+                or ((vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and (vdESPState.autoLeverEXWantsPriority or (not vdESPState.autoLeverEXPaused and vdESPState.autoLeverEXHoldPos ~= nil)))
         end
 
         local function isBlockedByStandaloneAutoFlee(pt, myHrpRef, extraMargin)
@@ -6294,7 +6303,7 @@ vdESPState.ghostRepairEXToggle = V_SurvivorEXSection:Toggle({
 end)
 
 -- ============================================================
--- 4C. AUTO LEVER EX (Priority Underground Exit Gate Opener)
+-- 4C. AUTO LEVER EX & AUTO EXIT EX (Exit Gate Opener + Auto Escape)
 -- ============================================================
 pcall(function()
     local Players = game:GetService("Players")
@@ -6314,13 +6323,29 @@ pcall(function()
     local autoLeverSteppedConn = nil
     local autoLeverHeartbeatConn = nil
     local autoLeverAnimConn = nil
+    local autoEscapeTimeConn = nil
     local lastServerLeverConfirm = 0
+    local escapetimeTriggeredTick = 0
     local sessionCompletedLevers = {}
-    local unreadyLockout = false
+    local initialDoorY = {}
+    local initialDoorCanCollide = {}
+    local unreadyLockoutUntil = 0
     local sawMultiGensLeft = false
+    local engineRunning = false
+    local lastExitNotifyTick = 0
+    local lastGuiScanTick = 0
+    local cachedGuiFixedGens = 0
 
-    local function checkActive()
-        return vdESPState and vdESPState.autoLeverEXEnabled and scriptRunning
+    local function isAnyLeverExitEnabled()
+        return vdESPState and (vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and scriptRunning
+    end
+
+    local function hasLocalEscaped(myChar)
+        if not localPlayer or not myChar or not myChar.Parent then return true end
+        if localPlayer:GetAttribute("HasEscaped") == true or localPlayer:GetAttribute("Escaped") == true then return true end
+        if myChar:GetAttribute("HasEscaped") == true or myChar:GetAttribute("Escaped") == true then return true end
+        if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, localPlayer) then return true end
+        return false
     end
 
     local function clearMarker()
@@ -6331,21 +6356,26 @@ pcall(function()
         end
     end
 
-    local function setMarker(gateModel, targetPart)
+    local function setMarker(gateModel, targetPart, isExitMode)
         local adornee = (gateModel and gateModel:IsA("Model") and gateModel) or targetPart
         if not adornee or not adornee.Parent then return end
+        local fillCol = isExitMode and Color3.fromRGB(40, 255, 130) or Color3.fromRGB(0, 220, 255)
+        local outCol = isExitMode and Color3.fromRGB(180, 255, 210) or Color3.fromRGB(160, 245, 255)
         local hl = adornee:FindFirstChild("AutoLeverEXHighlight")
         if not hl then
             clearMarker()
             hl = Instance.new("Highlight")
             hl.Name = "AutoLeverEXHighlight"
-            hl.FillColor = Color3.fromRGB(0, 220, 255)
-            hl.OutlineColor = Color3.fromRGB(160, 245, 255)
+            hl.FillColor = fillCol
+            hl.OutlineColor = outCol
             hl.FillTransparency = 0.25
             hl.OutlineTransparency = 0
             hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
             hl.Adornee = adornee
             hl.Parent = adornee
+        elseif hl.FillColor ~= fillCol then
+            hl.FillColor = fillCol
+            hl.OutlineColor = outCol
         end
     end
 
@@ -6390,9 +6420,9 @@ pcall(function()
         end
     end
 
-    local function isYieldedByOtherFeatures(myChar, leverPt)
+    local function isYieldedByOtherFeatures(myChar, targetObjOrPos, forExitWalk)
         if not myChar or not myChar:IsDescendantOf(workspace) then return true end
-        if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, localPlayer) then return true end
+        if hasLocalEscaped(myChar) then return true end
         if isPlayerKiller and isPlayerKiller() then return true end
         if isCharacterHooked and isCharacterHooked(myChar) then return true end
         if isCharacterKnocked and isCharacterKnocked(myChar) then return true end
@@ -6403,11 +6433,15 @@ pcall(function()
             if vdESPState.rescueEXEnabled and (vdESPState.rescueEXWantsPriority or (not vdESPState.rescueEXPaused and vdESPState.rescueEXHoldPos ~= nil)) then
                 return true
             end
-            if vdESPState.autoFleeEnabled and leverPt and leverPt.Parent and getKiller then
-                local killer = getKiller()
-                local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-                if kHrp and (kHrp.Position - leverPt.Position).Magnitude <= (vdESPState.autoFleeDistance or 100) then
-                    return true
+            if vdESPState.autoFleeEnabled and targetObjOrPos and getKiller then
+                local tgtPos = (typeof(targetObjOrPos) == "Vector3") and targetObjOrPos or (targetObjOrPos.Parent and targetObjOrPos.Position)
+                if tgtPos then
+                    local killer = getKiller()
+                    local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
+                    local checkDist = forExitWalk and math.min(tonumber(vdESPState.autoFleeDistance) or 100, 32) or (tonumber(vdESPState.autoFleeDistance) or 100)
+                    if kHrp and (kHrp.Position - tgtPos).Magnitude <= checkDist then
+                        return true
+                    end
                 end
             end
         end
@@ -6479,18 +6513,74 @@ pcall(function()
             if done then fixed = fixed + 1 end
         end
 
+        -- Check power/endgame attributes across workspace and ReplicatedStorage
+        local powerAttrs = { "ExitsPowered", "GatesPowered", "ExitPowered", "Endgame", "EscapeActive", "AllGeneratorsDone", "GatesActive" }
+        for _, root in ipairs({ workspace, ReplicatedStorage }) do
+            for _, attr in ipairs(powerAttrs) do
+                if root:GetAttribute(attr) == true then
+                    fixed = math.max(fixed, 5)
+                end
+            end
+        end
+
         local remAttr = workspace:GetAttribute("GeneratorsLeft")
             or workspace:GetAttribute("GensLeft")
             or workspace:GetAttribute("GeneratorsRemaining")
+            or workspace:GetAttribute("GensRemaining")
             or ReplicatedStorage:GetAttribute("GeneratorsLeft")
             or ReplicatedStorage:GetAttribute("GensLeft")
+            or ReplicatedStorage:GetAttribute("GeneratorsRemaining")
         if remAttr ~= nil and tonumber(remAttr) then
             local rNum = tonumber(remAttr)
             if rNum >= 2 then
                 sawMultiGensLeft = true
-            elseif sawMultiGensLeft and rNum >= 0 and rNum <= 1 then
-                fixed = math.max(fixed, 5 - rNum)
+            elseif rNum == 0 then
+                fixed = math.max(fixed, 5)
+            elseif rNum == 1 and (sawMultiGensLeft or #genList >= 5 or fixed >= 3) then
+                fixed = math.max(fixed, 4)
             end
+        end
+
+        if escapetimeTriggeredTick > 0 then
+            fixed = math.max(fixed, 5)
+        end
+
+        -- Lightweight PlayerGui HUD scan (at most twice per second) for late toggles
+        if (tick() - lastGuiScanTick) >= 0.5 then
+            lastGuiScanTick = tick()
+            cachedGuiFixedGens = 0
+            pcall(function()
+                local pg = localPlayer and localPlayer:FindFirstChild("PlayerGui")
+                if not pg then return end
+                for _, gui in ipairs(pg:GetChildren()) do
+                    local gLow = gui.Name:lower()
+                    if gui:IsA("ScreenGui") and gui.Enabled and not gLow:find("windui") and not gLow:find("skillcheck") and not gLow:find("riel") then
+                        for _, desc in ipairs(gui:GetDescendants()) do
+                            if desc:IsA("TextLabel") and desc.Visible and type(desc.Text) == "string" and #desc.Text > 0 and #desc.Text <= 80 then
+                                local txt = desc.Text:lower()
+                                if txt:find("power") and (txt:find("exit") or txt:find("gate")) then
+                                    cachedGuiFixedGens = 5
+                                    break
+                                elseif txt:find("exit gates") and (txt:find("open") or txt:find("escape") or txt:find("powered")) then
+                                    cachedGuiFixedGens = 5
+                                    break
+                                elseif txt:find("0 generator") or txt:find("0 gen") then
+                                    cachedGuiFixedGens = 5
+                                    break
+                                elseif txt:find("1 generator") or txt:find("1 gen") then
+                                    if #genList >= 5 or sawMultiGensLeft then
+                                        cachedGuiFixedGens = math.max(cachedGuiFixedGens, 4)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if cachedGuiFixedGens >= 5 then break end
+                end
+            end)
+        end
+        if cachedGuiFixedGens > fixed then
+            fixed = cachedGuiFixedGens
         end
 
         return fixed, #genList
@@ -6518,15 +6608,36 @@ pcall(function()
         return bestProg
     end
 
+    local function isGateDoorOpen(gate)
+        if not gate or not gate.doorParts then return false end
+        for _, dp in ipairs(gate.doorParts) do
+            if dp and dp.Parent then
+                local y0 = initialDoorY[dp]
+                if y0 and (dp.Position.Y - y0) >= 3.8 then
+                    return true
+                end
+                local c0 = initialDoorCanCollide[dp]
+                if c0 == true and dp.CanCollide == false then
+                    return true
+                end
+                if dp.Size.Magnitude >= 6 and dp.CanCollide == false and dp.Transparency >= 0.85 and (escapetimeTriggeredTick > 0 or readLeverProgress(gate) >= 90) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
     local function isGateCompleted(gate)
-        if not gate or not gate.point or not gate.point.Parent then return true, 100 end
+        if not gate or not gate.point or not gate.point.Parent then return false, 0 end
         if sessionCompletedLevers[gate.point] or (gate.model and sessionCompletedLevers[gate.model]) then
             return true, 100
         end
         local prog = readLeverProgress(gate)
         if prog >= 99.5 then return true, 100 end
+        if isGateDoorOpen(gate) then return true, 100 end
 
-        local boolAttrs = { "Opened", "Open", "IsOpen", "Completed", "Activated", "Done", "Unlocked" }
+        local boolAttrs = { "Opened", "Open", "IsOpen", "Completed", "Activated", "Done", "Unlocked", "GateOpen" }
         local objs = { gate.model, gate.point.Parent, gate.point }
         for _, obj in ipairs(objs) do
             if obj and obj.Parent then
@@ -6548,8 +6659,15 @@ pcall(function()
         if done then return false end
         if prog > 0.1 then return true end
 
+        -- Check live active ProximityPrompts FIRST (even if parent attribute lags behind)
+        for _, p in ipairs(gate.prompts) do
+            if p and p.Parent and p.Enabled == true then
+                return true
+            end
+        end
+
         local objs = { gate.model, gate.point and gate.point.Parent, gate.point, workspace, ReplicatedStorage }
-        local posAttrs = { "Powered", "IsPowered", "CanExit", "CanPull", "CanInteract", "LeverActive", "ExitActive", "ExitsPowered", "GatesPowered", "ExitPowered", "Ready", "Accessible", "Available" }
+        local posAttrs = { "Powered", "IsPowered", "CanExit", "CanPull", "CanInteract", "LeverActive", "ExitActive", "ExitsPowered", "GatesPowered", "ExitPowered", "Ready", "Accessible", "Available", "Unlocked" }
         for _, obj in ipairs(objs) do
             if obj then
                 for _, attr in ipairs(posAttrs) do
@@ -6562,11 +6680,6 @@ pcall(function()
             or (gate.point and (gate.point:GetAttribute("Locked") == true or CollectionService:HasTag(gate.point, "Locked")))
         if explicitlyLocked then return false end
 
-        for _, p in ipairs(gate.prompts) do
-            if p and p.Parent and p.Enabled == true then
-                return true
-            end
-        end
         return false
     end
 
@@ -6588,22 +6701,40 @@ pcall(function()
         return false
     end
 
+    local function isExitContainerFolder(inst)
+        if not inst or not inst:IsA("Folder") then return false end
+        local low = inst.Name:lower()
+        return low == "exits" or low == "exitgates" or low == "gates" or low == "levers" or low == "exit" or low == "doors"
+    end
+
     local function collectExitLevers(myChar)
         local byModel = {}
         local ordered = {}
 
         local function registerGate(candidate)
             if isExcludedObject(candidate, myChar) then return end
+            if isExitContainerFolder(candidate) then
+                for _, ch in ipairs(candidate:GetChildren()) do
+                    registerGate(ch)
+                end
+                return
+            end
+
             local gateModel = nil
-            if candidate:IsA("Model") then
+            if candidate:IsA("Model") or candidate:IsA("Folder") then
                 gateModel = candidate
             else
                 local curr = candidate.Parent
                 while curr and curr ~= workspace do
-                    local low = curr.Name:lower()
-                    if curr:IsA("Model") and (low:find("exit") or low:find("gate") or low:find("lever") or (curr.Parent and (curr.Parent.Name:lower():find("exit") or curr.Parent.Name:lower():find("gate")))) then
-                        gateModel = curr
+                    if isExitContainerFolder(curr) then
                         break
+                    end
+                    local low = curr.Name:lower()
+                    if (curr:IsA("Model") or curr:IsA("Folder")) and (low:find("exit") or low:find("gate") or low:find("lever") or (curr.Parent and isExitContainerFolder(curr.Parent))) then
+                        gateModel = curr
+                        if curr.Parent and isExitContainerFolder(curr.Parent) then
+                            break
+                        end
                     end
                     curr = curr.Parent
                 end
@@ -6614,6 +6745,8 @@ pcall(function()
             local bestPart = nil
             local bestScore = -999
             local prompts = {}
+            local doorParts = {}
+            local escapeZones = {}
             local searchScope = gateModel:GetDescendants()
             if candidate:IsA("BasePart") then table.insert(searchScope, candidate) end
 
@@ -6622,12 +6755,22 @@ pcall(function()
                     table.insert(prompts, desc)
                 elseif desc:IsA("BasePart") then
                     local low = desc.Name:lower()
+                    if (low:find("escape") or low:find("exitarea") or low:find("exitzone") or low:find("exittrigger") or low:find("finish") or low:find("leave") or (low:find("trigger") and not low:find("lever"))) and not isExcludedObject(desc, myChar) then
+                        table.insert(escapeZones, desc)
+                    elseif (low:find("door") or low:find("shutter") or low:find("bars") or (low:find("gate") and not low:find("lever") and not low:find("switch") and not low:find("frame") and not low:find("post"))) and desc.Size.Magnitude >= 4 then
+                        table.insert(doorParts, desc)
+                        if initialDoorY[desc] == nil then
+                            initialDoorY[desc] = desc.Position.Y
+                            initialDoorCanCollide[desc] = desc.CanCollide
+                        end
+                    end
+
                     local sc = 0
                     if desc == candidate then sc = sc + 10 end
-                    if desc:FindFirstChildWhichIsA("ProximityPrompt") then sc = sc + 60 end
-                    if low == "leverpoint" or low == "exitpoint" or low == "lever" or low == "switch" then sc = sc + 50 end
-                    if low:find("lever") or low:find("switch") or low:find("handle") or low:find("pull") or low:find("button") then sc = sc + 25 end
-                    if low:find("door") or low:find("wall") or low:find("frame") or low:find("pillar") then sc = sc - 15 end
+                    if desc:FindFirstChildWhichIsA("ProximityPrompt") then sc = sc + 65 end
+                    if low == "leverpoint" or low == "exitpoint" or low == "lever" or low == "switch" then sc = sc + 55 end
+                    if low:find("lever") or low:find("switch") or low:find("handle") or low:find("pull") or low:find("button") then sc = sc + 28 end
+                    if low:find("door") or low:find("wall") or low:find("frame") or low:find("pillar") or low:find("escape") or low:find("zone") or low:find("trigger") then sc = sc - 25 end
                     if sc > bestScore then
                         bestScore = sc
                         bestPart = desc
@@ -6642,13 +6785,13 @@ pcall(function()
             end
 
             if bestPart and bestPart:IsA("BasePart") then
-                local entry = { model = gateModel, point = bestPart, prompts = prompts }
+                local entry = { model = gateModel, point = bestPart, prompts = prompts, doorParts = doorParts, escapeZones = escapeZones }
                 byModel[gateModel] = entry
                 table.insert(ordered, entry)
             end
         end
 
-        for _, tagName in ipairs({ "ExitLever", "LeverPoint", "ExitPoint", "GateLever", "ExitGate", "ExitSwitch", "Lever" }) do
+        for _, tagName in ipairs({ "ExitLever", "LeverPoint", "ExitPoint", "GateLever", "ExitGate", "ExitSwitch", "Lever", "Exit", "EscapeZone", "ExitArea" }) do
             pcall(function()
                 for _, obj in ipairs(CollectionService:GetTagged(tagName)) do
                     registerGate(obj)
@@ -6658,12 +6801,18 @@ pcall(function()
 
         local map = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
         if map then
-            for _, folderName in ipairs({ "Exits", "ExitGates", "Gates", "Levers", "Exit" }) do
+            for _, folderName in ipairs({ "Exits", "ExitGates", "Gates", "Levers", "Exit", "Doors" }) do
                 local f = map:FindFirstChild(folderName)
                 if f then
                     for _, child in ipairs(f:GetChildren()) do
                         registerGate(child)
                     end
+                end
+            end
+            for _, child in ipairs(map:GetChildren()) do
+                local low = child.Name:lower()
+                if low:find("exitgate") or low:find("exitlever") or low:match("^gate[%s_%-]*%d*$") or low:match("^exit[%s_%-]*%d*$") then
+                    registerGate(child)
                 end
             end
         end
@@ -6677,7 +6826,7 @@ pcall(function()
                     end
                 elseif desc:IsA("BasePart") or desc:IsA("Model") then
                     local low = desc.Name:lower()
-                    if low == "exitlever" or low == "leverpoint" or low == "exitpoint" or low == "gatelever" or low == "exitgate" then
+                    if low == "exitlever" or low == "leverpoint" or low == "exitpoint" or low == "gatelever" or low == "exitgate" or low == "exitswitch" then
                         registerGate(desc)
                     end
                 end
@@ -6687,20 +6836,51 @@ pcall(function()
         return ordered
     end
 
-    local function computeUndergroundLeverPos(leverPt, gateModel)
+    local function computeLeverTargetPos(leverPt, gateModel, useSurface)
         local floorY = autoLeverFloorY
         if not floorY and vdESPState and vdESPState.findFloorYBelow then
             floorY = vdESPState.findFloorYBelow(leverPt.Position.X, leverPt.Position.Y, leverPt.Position.Z, gateModel)
             autoLeverFloorY = floorY
         end
-        local stepDepths = { 5.4, 4.5, 3.7 }
-        local baseDepth = stepDepths[(autoLeverRetryStep % 3) + 1] or 5.4
-        local desiredDepth = math.min(baseDepth, math.max(3.6, ghostDepthOffset or 5.4))
+
+        if useSurface then
+            local safeY = floorY and (floorY + 3.0) or leverPt.Position.Y
+            -- Stand slightly beside/in front of switch toward map center so character never embeds in wall
+            local genCenter = Vector3.zero
+            local genCount = 0
+            local map = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
+            if map then
+                for _, folderName in ipairs({ "Generators", "new Generators", "generators" }) do
+                    local f = map:FindFirstChild(folderName)
+                    if f then
+                        for _, ch in ipairs(f:GetChildren()) do
+                            local p = ch:IsA("BasePart") and ch or (ch:IsA("Model") and (ch.PrimaryPart or ch:FindFirstChildWhichIsA("BasePart")))
+                            if p then
+                                genCenter = genCenter + p.Position
+                                genCount = genCount + 1
+                            end
+                        end
+                    end
+                end
+            end
+            local dir = (genCount > 0) and ((genCenter / genCount) - leverPt.Position) or Vector3.new(0, 0, 1)
+            local flatDir = Vector3.new(dir.X, 0, dir.Z)
+            flatDir = (flatDir.Magnitude >= 0.1) and flatDir.Unit or Vector3.new(0, 0, 1)
+            return Vector3.new(leverPt.Position.X + flatDir.X * 2.2, safeY, leverPt.Position.Z + flatDir.Z * 2.2)
+        end
+
+        local stepDepths = { 3.7, 3.2, 3.7 }
+        local desiredDepth = stepDepths[(autoLeverRetryStep % 3) + 1] or 3.7
         local destY
-        if floorY then
-            destY = math.min(floorY - 3.6, floorY - desiredDepth)
+        if floorY and floorY <= (leverPt.Position.Y - 0.3) and floorY >= (leverPt.Position.Y - 6.5) then
+            destY = floorY - desiredDepth
         else
-            destY = leverPt.Position.Y - math.clamp(ghostDepthOffset or 7.0, 5.5, 8.2)
+            destY = leverPt.Position.Y - 6.8
+        end
+        -- Strictly preserve server interaction vertical radius (<= 7.8 studs below LeverPoint)
+        local minReachY = leverPt.Position.Y - 7.8
+        if destY < minReachY then
+            destY = minReachY
         end
         return Vector3.new(leverPt.Position.X, destY, leverPt.Position.Z)
     end
@@ -6718,9 +6898,10 @@ pcall(function()
             if hum.Sit then hum.Sit = false end
         end
 
-        setLeverCollisionState(myChar, false)
+        local useSurfaceHold = (autoLeverRetryStep % 3) == 2
+        setLeverCollisionState(myChar, useSurfaceHold)
         if vdESPState and vdESPState.setMovementBypass then
-            vdESPState.setMovementBypass(myChar, true)
+            vdESPState.setMovementBypass(myChar, not useSurfaceHold)
         end
 
         local curPos = myHrp.Position
@@ -6741,6 +6922,7 @@ pcall(function()
         autoLeverModel = nil
         autoLeverFloorY = nil
         autoLeverTransiting = false
+        engineRunning = false
         clearMarker()
         if vdESPState then
             vdESPState.autoLeverEXHoldPos = nil
@@ -6750,6 +6932,7 @@ pcall(function()
         if autoLeverSteppedConn then pcall(function() autoLeverSteppedConn:Disconnect() end) autoLeverSteppedConn = nil end
         if autoLeverHeartbeatConn then pcall(function() autoLeverHeartbeatConn:Disconnect() end) autoLeverHeartbeatConn = nil end
         if autoLeverAnimConn then pcall(function() autoLeverAnimConn:Disconnect() end) autoLeverAnimConn = nil end
+        if autoEscapeTimeConn then pcall(function() autoEscapeTimeConn:Disconnect() end) autoEscapeTimeConn = nil end
 
         local myChar = localPlayer and localPlayer.Character
         local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
@@ -6792,14 +6975,168 @@ pcall(function()
         end
     end
 
+    local function preClearConflictingAction(myChar, myHrp)
+        local wasDoingAction = myChar:GetAttribute("isRepairing") == true or myChar:GetAttribute("isHealing") == true or (ghostEXHoldPos ~= nil)
+        pcall(function()
+            if myChar:GetAttribute("isRepairing") == true then
+                local rmt = getVDRemotes and getVDRemotes()
+                if rmt and rmt.Generator and rmt.Generator:FindFirstChild("RepairEvent") and lastCapturedGenPoint then
+                    rmt.Generator.RepairEvent:FireServer(lastCapturedGenPoint, false, nil, lastCapturedRepairRequestId, myChar)
+                end
+                myChar:SetAttribute("isRepairing", false)
+            end
+            if myChar:GetAttribute("isHealing") == true then
+                myChar:SetAttribute("isHealing", false)
+            end
+            if CollectionService then
+                if myHrp then CollectionService:RemoveTag(myHrp, "doing action") end
+                CollectionService:RemoveTag(myChar, "doing action")
+            end
+        end)
+        if wasDoingAction then
+            task.wait(0.06)
+        end
+    end
+
+    local function computeExitCorridorData(gate, myChar)
+        -- Estimate map center from generators (defaults to origin) so outward direction aims straight out of the map
+        local genCenter = Vector3.zero
+        local genCount = 0
+        local map = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
+        if map then
+            for _, folderName in ipairs({ "Generators", "new Generators", "generators" }) do
+                local f = map:FindFirstChild(folderName)
+                if f then
+                    for _, ch in ipairs(f:GetChildren()) do
+                        local p = ch:IsA("BasePart") and ch or (ch:IsA("Model") and (ch.PrimaryPart or ch:FindFirstChildWhichIsA("BasePart")))
+                        if p then
+                            genCenter = genCenter + p.Position
+                            genCount = genCount + 1
+                        end
+                    end
+                end
+            end
+        end
+        if genCount > 0 then
+            genCenter = genCenter / genCount
+        end
+
+        local doorCenter = nil
+        local doorPartRef = nil
+        if gate.doorParts and #gate.doorParts > 0 then
+            local sum = Vector3.zero
+            local cnt = 0
+            for _, dp in ipairs(gate.doorParts) do
+                if dp and dp.Parent then
+                    sum = sum + dp.Position
+                    cnt = cnt + 1
+                    if not doorPartRef then doorPartRef = dp end
+                end
+            end
+            if cnt > 0 then doorCenter = sum / cnt end
+        end
+        if not doorCenter and gate.model and gate.model:IsA("Model") then
+            local okBB, bbCF = pcall(function() return gate.model:GetBoundingBox() end)
+            if okBB and bbCF then doorCenter = bbCF.Position end
+        end
+        doorCenter = doorCenter or gate.point.Position
+
+        local mapToGate = Vector3.new(doorCenter.X - genCenter.X, 0, doorCenter.Z - genCenter.Z)
+        local outDir = (mapToGate.Magnitude >= 0.5) and mapToGate.Unit or Vector3.new(1, 0, 0)
+        if doorPartRef and doorPartRef.Parent then
+            local sz = doorPartRef.Size
+            local candAxis = (sz.Z <= sz.X) and doorPartRef.CFrame.LookVector or doorPartRef.CFrame.RightVector
+            local flatAxis = Vector3.new(candAxis.X, 0, candAxis.Z)
+            if flatAxis.Magnitude >= 0.2 then
+                flatAxis = flatAxis.Unit
+                if flatAxis:Dot(outDir) < 0 then flatAxis = -flatAxis end
+                outDir = flatAxis
+            end
+        end
+
+        -- Find nearest explicit escape trigger BasePart inside gate OR within 45 studs of doorway
+        local escapePart = nil
+        local bestEscDist = math.huge
+        if gate.escapeZones then
+            for _, ep in ipairs(gate.escapeZones) do
+                if ep and ep.Parent then
+                    local d = (ep.Position - doorCenter).Magnitude
+                    if d < bestEscDist then
+                        bestEscDist = d
+                        escapePart = ep
+                    end
+                end
+            end
+        end
+        if not escapePart then
+            local searchRoot = map or workspace
+            for _, desc in ipairs(searchRoot:GetDescendants()) do
+                if desc:IsA("BasePart") and not isExcludedObject(desc, myChar) then
+                    local low = desc.Name:lower()
+                    if low:find("escape") or low:find("exitarea") or low:find("exitzone") or low:find("exittrigger") or low:find("finish") then
+                        local d = (desc.Position - doorCenter).Magnitude
+                        if d <= 48 and d < bestEscDist then
+                            bestEscDist = d
+                            escapePart = desc
+                        end
+                    end
+                end
+            end
+        end
+
+        local doorwayFloorY = (vdESPState and vdESPState.findFloorYBelow) and vdESPState.findFloorYBelow(doorCenter.X, doorCenter.Y + 4.0, doorCenter.Z, gate.model) or nil
+        if not doorwayFloorY then
+            doorwayFloorY = (vdESPState and vdESPState.findFloorYBelow) and vdESPState.findFloorYBelow(gate.point.Position.X, gate.point.Position.Y + 2.0, gate.point.Z, gate.model) or (doorCenter.Y - 3.0)
+        end
+
+        local innerX = doorCenter.X - outDir.X * 6.0
+        local innerZ = doorCenter.Z - outDir.Z * 6.0
+        local innerFloorY = (vdESPState and vdESPState.findFloorYBelow) and vdESPState.findFloorYBelow(innerX, doorCenter.Y + 5.0, innerZ, gate.model) or doorwayFloorY
+
+        local entrySurfacePos = Vector3.new(innerX, (innerFloorY or doorwayFloorY) + 3.1, innerZ)
+        local waypoints = {}
+        table.insert(waypoints, Vector3.new(doorCenter.X, doorwayFloorY + 3.1, doorCenter.Z))
+
+        if escapePart and escapePart.Parent then
+            local epPos = escapePart.Position
+            local epFloorY = (vdESPState and vdESPState.findFloorYBelow) and vdESPState.findFloorYBelow(epPos.X, epPos.Y + 4.0, epPos.Z, nil) or doorwayFloorY
+            table.insert(waypoints, Vector3.new(epPos.X, (epFloorY or epPos.Y) + 3.1, epPos.Z))
+            table.insert(waypoints, Vector3.new(epPos.X + outDir.X * 10, (epFloorY or epPos.Y) + 3.1, epPos.Z + outDir.Z * 10))
+        else
+            for _, distStep in ipairs({ 14, 26, 38 }) do
+                local wx = doorCenter.X + outDir.X * distStep
+                local wz = doorCenter.Z + outDir.Z * distStep
+                local wy = (vdESPState and vdESPState.findFloorYBelow) and vdESPState.findFloorYBelow(wx, doorwayFloorY + 6.0, wz, nil) or nil
+                if wy then
+                    table.insert(waypoints, Vector3.new(wx, wy + 3.1, wz))
+                else
+                    break
+                end
+            end
+        end
+
+        return {
+            doorCenter = doorCenter,
+            outDir = outDir,
+            entrySurfacePos = entrySurfacePos,
+            entryFloorY = innerFloorY or doorwayFloorY,
+            escapePart = escapePart,
+            waypoints = waypoints
+        }
+    end
+
     local function startAutoLeverEX()
+        if engineRunning and vdESPState and vdESPState.autoLeverEXSession and vdESPState.autoLeverEXSession > 0 then
+            return
+        end
         stopAutoLeverEX()
         if not vdESPState then return end
+        engineRunning = true
         vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
         local thisSession = vdESPState.autoLeverEXSession
 
         local function isStillRunning()
-            return checkActive() and vdESPState.autoLeverEXSession == thisSession
+            return isAnyLeverExitEnabled() and vdESPState.autoLeverEXSession == thisSession
         end
 
         local remotes = getVDRemotes and getVDRemotes()
@@ -6810,6 +7147,14 @@ pcall(function()
                     if animChar == localPlayer.Character and isPulling == true then
                         lastServerLeverConfirm = tick()
                     end
+                end)
+            end)
+        end
+        if remotes and remotes.Game and remotes.Game:FindFirstChild("Escapetime") then
+            pcall(function()
+                autoEscapeTimeConn = remotes.Game.Escapetime.OnClientEvent:Connect(function()
+                    if not isStillRunning() then return end
+                    escapetimeTriggeredTick = tick()
                 end)
             end)
         end
@@ -6838,16 +7183,16 @@ pcall(function()
             end
         end)
 
-        -- Main Auto Lever EX Priority & Pull Thread
+        -- Main Auto Lever EX & Auto Exit EX Coordinator Thread
         task.spawn(function()
             local trackedChar = nil
             local failCount = 0
-            local lastSawFour = false
+            local lastFixedSeen = -1
 
             while isStillRunning() do
                 local ok = pcall(function()
                     local myChar = localPlayer.Character
-                    if not myChar or not myChar:IsDescendantOf(workspace) then
+                    if not myChar or not myChar:IsDescendantOf(workspace) or hasLocalEscaped(myChar) then
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
@@ -6855,16 +7200,19 @@ pcall(function()
                         autoLeverModel = nil
                         autoLeverFloorY = nil
                         clearMarker()
-                        task.wait(0.2)
+                        task.wait(0.25)
                         return
                     end
 
                     if trackedChar ~= myChar then
                         trackedChar = myChar
                         sessionCompletedLevers = {}
-                        unreadyLockout = false
+                        initialDoorY = {}
+                        initialDoorCanCollide = {}
+                        unreadyLockoutUntil = 0
                         sawMultiGensLeft = false
-                        lastSawFour = false
+                        escapetimeTriggeredTick = 0
+                        lastFixedSeen = -1
                         failCount = 0
                         autoLeverRetryStep = 0
                         autoLeverOrigCFrame = nil
@@ -6885,7 +7233,7 @@ pcall(function()
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
                         clearMarker()
-                        task.wait(0.2)
+                        task.wait(0.25)
                         return
                     end
 
@@ -6898,52 +7246,260 @@ pcall(function()
                         return
                     end
 
-                    local fixedGens, _ = getFixedGeneratorStatus(myChar)
                     local allGates = collectExitLevers(myChar)
-                    local anyAccessible = false
-                    local bestGate = nil
-                    local bestDist = math.huge
+                    local openGates = {}
+                    local closedGates = {}
+                    local accessibleGates = {}
+
+                    local killer = getKiller and getKiller()
+                    local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
+                    local kPos = kHrp and kHrp.Position or nil
+                    local safeDist = tonumber(vdESPState.autoFleeDistance) or 100
 
                     for _, g in ipairs(allGates) do
                         local done = isGateCompleted(g)
-                        if not done then
+                        if done then
+                            table.insert(openGates, g)
+                        else
+                            table.insert(closedGates, g)
                             if isGateAccessible(g) then
-                                anyAccessible = true
+                                table.insert(accessibleGates, g)
                             end
-                            local d = (myHrp.Position - g.point.Position).Magnitude
-                            if d < bestDist then
-                                bestDist = d
+                        end
+                    end
+
+                    -- If Escapetime endgame collapse fired (teammate opened a gate without known bool attr), infer safest open gate
+                    if #openGates == 0 and escapetimeTriggeredTick > 0 and #allGates > 0 and vdESPState.autoExitEXEnabled then
+                        for _, g in ipairs(allGates) do
+                            local anyOpenPart = false
+                            if g.doorParts then
+                                for _, dp in ipairs(g.doorParts) do
+                                    if dp and dp.Parent and not dp.CanCollide then
+                                        anyOpenPart = true
+                                        break
+                                    end
+                                end
+                            end
+                            if anyOpenPart then
+                                table.insert(openGates, g)
+                            end
+                        end
+                        if #openGates == 0 then
+                            local fallbackGate = allGates[1]
+                            local bestScore = -math.huge
+                            for _, g in ipairs(allGates) do
+                                local gp = g.point.Position
+                                local kd = kPos and (gp - kPos).Magnitude or 200
+                                local md = (gp - myHrp.Position).Magnitude
+                                local sc = kd * 1.4 - md * 0.5
+                                if sc > bestScore then
+                                    bestScore = sc
+                                    fallbackGate = g
+                                end
+                            end
+                            if fallbackGate then table.insert(openGates, fallbackGate) end
+                        end
+                    end
+
+                    -- ============================================================
+                    -- PRIORITY 1: AUTO EXIT EX (Gate Already Open / Lever Done!)
+                    -- ============================================================
+                    if vdESPState.autoExitEXEnabled and #openGates > 0 then
+                        local bestOpenGate = nil
+                        local bestOpenScore = -math.huge
+                        for _, og in ipairs(openGates) do
+                            if not isYieldedByOtherFeatures(myChar, og.point, true) then
+                                local gp = og.point.Position
+                                local md = (myHrp.Position - gp).Magnitude
+                                local kd = kPos and (kPos - gp).Magnitude or 200
+                                local sc = math.min(kd, 160) * 1.3 - md * 0.7
+                                if sc > bestOpenScore then
+                                    bestOpenScore = sc
+                                    bestOpenGate = og
+                                end
+                            end
+                        end
+
+                        if bestOpenGate then
+                            local route = computeExitCorridorData(bestOpenGate, myChar)
+                            vdESPState.autoLeverEXWantsPriority = true
+                            autoLeverPoint = bestOpenGate.point
+                            autoLeverModel = bestOpenGate.model
+                            autoLeverFloorY = route.entryFloorY
+                            setMarker(bestOpenGate.model, bestOpenGate.point, true)
+                            preClearConflictingAction(myChar, myHrp)
+
+                            if (tick() - lastExitNotifyTick) >= 5.0 then
+                                lastExitNotifyTick = tick()
+                                pcall(function()
+                                    WindUI:Notify({ Title = "🚪 Auto Exit EX", Content = "Gate opened! Moving through Exit Gate...", Duration = 2 })
+                                end)
+                            end
+
+                            -- If far (>18 studs) or underground, silently transit underground to gate threshold first
+                            local distToEntry = (myHrp.Position - route.entrySurfacePos).Magnitude
+                            local onSurfaceAtEntry = distToEntry <= 18 and math.abs(myHrp.Position.Y - route.entrySurfacePos.Y) <= 5.5
+                            if not onSurfaceAtEntry and vdESPState.microTransitTo then
+                                local underApproach = Vector3.new(route.entrySurfacePos.X, (route.entryFloorY or route.entrySurfacePos.Y - 3.1) - 3.5, route.entrySurfacePos.Z)
+                                autoLeverTransiting = true
+                                autoLeverHoldPos = nil
+                                vdESPState.autoLeverEXHoldPos = nil
+                                local okUnder = vdESPState.microTransitTo(myChar, myHrp, underApproach, function()
+                                    return isStillRunning() and vdESPState.autoExitEXEnabled and not isYieldedByOtherFeatures(myChar, myHrp, true)
+                                end, true, 7.5)
+                                autoLeverTransiting = false
+                                if not okUnder or not isStillRunning() or hasLocalEscaped(myChar) or isYieldedByOtherFeatures(myChar, myHrp, true) then
+                                    unlockMotion(myChar, myHrp, true, not isYieldedByOtherFeatures(myChar, nil))
+                                    task.wait(0.15)
+                                    return
+                                end
+                            end
+
+                            -- Surface cleanly onto open corridor floor and physically run through doorway & escape zone
+                            autoLeverHoldPos = nil
+                            vdESPState.autoLeverEXHoldPos = nil
+                            autoLeverTransiting = false
+                            setLeverCollisionState(myChar, true)
+                            if vdESPState.setMovementBypass then
+                                vdESPState.setMovementBypass(myChar, false)
+                            end
+                            myChar:SetAttribute("isExiting", false)
+                            hum.PlatformStand = false
+                            if hum.Sit then hum.Sit = false end
+
+                            if (myHrp.Position - route.entrySurfacePos).Magnitude > 6.5 or myHrp.Position.Y < ((route.entryFloorY or 0) - 0.5) then
+                                myHrp.AssemblyLinearVelocity = Vector3.zero
+                                myHrp.AssemblyAngularVelocity = Vector3.zero
+                                myHrp.CFrame = CFrame.new(route.entrySurfacePos, route.entrySurfacePos + route.outDir)
+                                RunService.Heartbeat:Wait()
+                            end
+
+                            local perpDir = Vector3.new(-route.outDir.Z, 0, route.outDir.X)
+                            local escapeDone = false
+                            for _, wp in ipairs(route.waypoints) do
+                                if not isStillRunning() or not vdESPState.autoExitEXEnabled or hasLocalEscaped(myChar) then
+                                    escapeDone = true
+                                    break
+                                end
+                                if isYieldedByOtherFeatures(myChar, myHrp, true) then break end
+
+                                local walkStart = tick()
+                                local lastCheckPos = myHrp.Position
+                                local lastProgressTick = walkStart
+                                local sideTries = 0
+
+                                while tick() - walkStart < 2.2 do
+                                    if not isStillRunning() or not vdESPState.autoExitEXEnabled then break end
+                                    if hasLocalEscaped(myChar) then
+                                        escapeDone = true
+                                        break
+                                    end
+                                    if isYieldedByOtherFeatures(myChar, myHrp, true) then break end
+
+                                    local targetWp = wp
+                                    if sideTries == 1 then
+                                        targetWp = wp + perpDir * 3.5
+                                    elseif sideTries == 2 then
+                                        targetWp = wp - perpDir * 3.5
+                                    end
+
+                                    pcall(function() hum:MoveTo(targetWp) end)
+                                    local distFlat = Vector3.new(myHrp.Position.X - targetWp.X, 0, myHrp.Position.Z - targetWp.Z).Magnitude
+                                    if distFlat <= 4.0 then
+                                        break
+                                    end
+
+                                    if (myHrp.Position - lastCheckPos).Magnitude >= 0.75 then
+                                        lastCheckPos = myHrp.Position
+                                        lastProgressTick = tick()
+                                    elseif (tick() - lastProgressTick) >= 0.45 then
+                                        sideTries = (sideTries + 1) % 3
+                                        lastProgressTick = tick()
+                                        if sideTries == 0 then
+                                            if vdESPState.microTransitTo then
+                                                vdESPState.microTransitTo(myChar, myHrp, Vector3.new(targetWp.X, myHrp.Position.Y, targetWp.Z), function()
+                                                    return isStillRunning() and not hasLocalEscaped(myChar)
+                                                end, false, 4.5)
+                                            else
+                                                hum.Jump = true
+                                            end
+                                            break
+                                        end
+                                    end
+                                    task.wait(0.05)
+                                end
+                                if escapeDone then break end
+                            end
+
+                            clearMarker()
+                            vdESPState.autoLeverEXWantsPriority = false
+                            if hasLocalEscaped(myChar) then
+                                pcall(function()
+                                    WindUI:Notify({ Title = "🏁 Auto Exit EX", Content = "Escaped successfully!", Duration = 3 })
+                                end)
+                                task.wait(0.5)
+                            else
+                                task.wait(0.15)
+                            end
+                            return
+                        end
+                    end
+
+                    -- ============================================================
+                    -- PRIORITY 2: AUTO LEVER EX (Pull Switch After 4-5 Gens / Accessible)
+                    -- ============================================================
+                    if not vdESPState.autoLeverEXEnabled then
+                        vdESPState.autoLeverEXWantsPriority = false
+                        autoLeverHoldPos = nil
+                        vdESPState.autoLeverEXHoldPos = nil
+                        clearMarker()
+                        task.wait(0.35)
+                        return
+                    end
+
+                    local fixedGens, _ = getFixedGeneratorStatus(myChar)
+                    if fixedGens ~= lastFixedSeen then
+                        if fixedGens > lastFixedSeen then
+                            unreadyLockoutUntil = 0
+                        end
+                        lastFixedSeen = fixedGens
+                    end
+                    local anyAccessible = #accessibleGates > 0
+                    if fixedGens >= 5 or anyAccessible or tick() >= unreadyLockoutUntil then
+                        unreadyLockoutUntil = 0
+                    end
+
+                    local candidateList = anyAccessible and accessibleGates or closedGates
+                    local bestGate = nil
+                    local bestGateScore = -math.huge
+                    for _, g in ipairs(candidateList) do
+                        local kd = kPos and (g.point.Position - kPos).Magnitude or 999
+                        local md = (myHrp.Position - g.point.Position).Magnitude
+                        local isSafe = (not vdESPState.autoFleeEnabled) or (not kPos) or (kd > safeDist)
+                        if isSafe then
+                            local sc = math.min(kd, 180) * 0.4 - md
+                            if sc > bestGateScore then
+                                bestGateScore = sc
                                 bestGate = g
                             end
                         end
                     end
 
-                    -- If server progressed to 5 gens or any lever became explicitly accessible, clear 4-gen early lockout
-                    if fixedGens >= 5 or anyAccessible then
-                        unreadyLockout = false
-                    end
-                    if fixedGens >= 4 and not lastSawFour then
-                        lastSawFour = true
-                        unreadyLockout = false
-                    end
-
-                    if #allGates > 0 and not bestGate then
-                        -- All detected exit gates are already opened
+                    if not bestGate then
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
-                        if autoLeverPoint or autoLeverModel or (autoLeverFloorY and myHrp.Position.Y < (autoLeverFloorY - 0.5)) then
-                            local isCurrentlyUnderground = autoLeverFloorY ~= nil and myHrp.Position.Y < (autoLeverFloorY - 0.5)
+                        if autoLeverFloorY and myHrp.Position.Y < (autoLeverFloorY - 0.5) then
                             autoLeverPoint = nil
                             autoLeverModel = nil
                             clearMarker()
-                            unlockMotion(myChar, myHrp, isCurrentlyUnderground, true)
+                            unlockMotion(myChar, myHrp, true, true)
                         end
-                        task.wait(0.5)
+                        task.wait(0.3)
                         return
                     end
 
-                    local conditionMet = bestGate and (anyAccessible or (fixedGens >= 4 and not unreadyLockout))
+                    local conditionMet = anyAccessible or (fixedGens >= 4 and tick() >= unreadyLockoutUntil)
                     if not conditionMet then
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
@@ -6953,7 +7509,6 @@ pcall(function()
                         return
                     end
 
-                    -- Check if Killer is camping the target lever while Auto Flee is active
                     if isYieldedByOtherFeatures(myChar, bestGate.point) then
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
@@ -6975,21 +7530,24 @@ pcall(function()
                     autoLeverModel = targetModel
                     autoLeverFloorY = vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(targetPt.Position.X, targetPt.Position.Y, targetPt.Position.Z, targetModel) or nil
 
-                    local destPos = computeUndergroundLeverPos(targetPt, targetModel)
+                    local useSurface = (autoLeverRetryStep % 3) == 2
+                    local destPos = computeLeverTargetPos(targetPt, targetModel, useSurface)
                     autoLeverTransiting = true
                     autoLeverHoldPos = nil
                     vdESPState.autoLeverEXHoldPos = nil
+                    preClearConflictingAction(myChar, myHrp)
+
                     local arrivedLever = true
                     if vdESPState.microTransitTo then
                         arrivedLever = vdESPState.microTransitTo(myChar, myHrp, destPos, function()
-                            return isStillRunning() and targetPt.Parent and not isYieldedByOtherFeatures(myChar, targetPt)
-                        end, true, 6.5)
+                            return isStillRunning() and vdESPState.autoLeverEXEnabled and targetPt.Parent and not isYieldedByOtherFeatures(myChar, targetPt)
+                        end, not useSurface, 6.5)
                     end
-                    if not isStillRunning() or not targetPt.Parent or isYieldedByOtherFeatures(myChar, targetPt) then
+                    if not isStillRunning() or not vdESPState.autoLeverEXEnabled or not targetPt.Parent or isYieldedByOtherFeatures(myChar, targetPt) then
                         autoLeverTransiting = false
                         return
                     end
-                    if not arrivedLever or (myHrp.Position - destPos).Magnitude > 6.5 then
+                    if not arrivedLever or (myHrp.Position - destPos).Magnitude > 7.5 then
                         autoLeverTransiting = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
@@ -6997,11 +7555,12 @@ pcall(function()
                         unlockMotion(myChar, myHrp, false, true)
                         if failCount >= 2 then
                             vdESPState.autoLeverEXPaused = true
-                            local pauseEnd = tick() + 2.0
+                            local pauseEnd = tick() + 1.8
                             while tick() < pauseEnd and isStillRunning() and not isYieldedByOtherFeatures(myChar, targetPt) do
                                 task.wait(0.05)
                             end
                             failCount = 0
+                            autoLeverRetryStep = (autoLeverRetryStep + 1) % 3
                             vdESPState.autoLeverEXPaused = false
                         else
                             task.wait(0.12)
@@ -7012,10 +7571,10 @@ pcall(function()
                     autoLeverHoldPos = destPos
                     vdESPState.autoLeverEXHoldPos = destPos
                     autoLeverTransiting = false
-                    setMarker(targetModel, targetPt)
+                    setMarker(targetModel, targetPt, false)
 
-                    -- Hold buried underground for 0.12s so server receives underground CFrame before LeverEvent
-                    local settleEnd = tick() + 0.12
+                    -- Hold at target for 0.14s so server receives updated CFrame BEFORE LeverEvent
+                    local settleEnd = tick() + 0.14
                     while tick() < settleEnd and isStillRunning() and targetPt.Parent do
                         enforcePos(0.20)
                         task.wait(0.0001)
@@ -7046,14 +7605,12 @@ pcall(function()
                                 myChar:SetAttribute("isExiting", true)
                             end)
                         end
-                        if (autoLeverRetryStep % 3) >= 1 or not hasLeverRemote then
-                            triggerLeverPrompts(bestGate)
-                        end
+                        triggerLeverPrompts(bestGate)
                     end
 
                     startPullAttempt()
 
-                    while isStillRunning() and targetPt.Parent and vdESPState.autoLeverEXWantsPriority do
+                    while isStillRunning() and vdESPState.autoLeverEXEnabled and targetPt.Parent and vdESPState.autoLeverEXWantsPriority do
                         if isYieldedByOtherFeatures(myChar, targetPt) then
                             if hasLeverRemote then
                                 pcall(function() rmt.Exit.LeverEvent:FireServer(targetPt, false, requestId, myChar) end)
@@ -7068,7 +7625,7 @@ pcall(function()
                         end
 
                         local doneNow, progNow = isGateCompleted(bestGate)
-                        if doneNow or progNow >= 99.5 then
+                        if doneNow or progNow >= 99.5 or (escapetimeTriggeredTick >= attemptStart) then
                             sessionCompletedLevers[targetPt] = true
                             if targetModel then sessionCompletedLevers[targetModel] = true end
                             if hasLeverRemote then
@@ -7079,15 +7636,21 @@ pcall(function()
                             clearMarker()
                             failCount = 0
                             autoLeverRetryStep = 0
+                            autoLeverHoldPos = nil
+                            vdESPState.autoLeverEXHoldPos = nil
+                            pcall(function()
+                                WindUI:Notify({ Title = "✅ Auto Lever EX", Content = vdESPState.autoExitEXEnabled and "Gate open! Heading into Exit..." or "Exit Gate 100% open!", Duration = 2 })
+                            end)
                             break
                         end
 
                         -- Keepalive pull pulse
                         if (tick() - lastPulseSent) >= 0.65 then
                             lastPulseSent = tick()
-                            autoLeverHoldPos = computeUndergroundLeverPos(targetPt, targetModel)
+                            useSurface = (autoLeverRetryStep % 3) == 2
+                            autoLeverHoldPos = computeLeverTargetPos(targetPt, targetModel, useSurface)
                             vdESPState.autoLeverEXHoldPos = autoLeverHoldPos
-                            setMarker(targetModel, targetPt)
+                            setMarker(targetModel, targetPt, false)
                             if hasLeverRemote then
                                 pcall(function()
                                     rmt.Exit.LeverEvent:FireServer(targetPt, true, requestId, myChar)
@@ -7099,15 +7662,14 @@ pcall(function()
                             end
                         end
 
-                        -- Check progress OR server LeverAnim confirmation before flagging stall
                         if progNow > (lastObservedProg + 0.01) then
                             lastObservedProg = progNow
                             lastProgressTime = tick()
                             failCount = 0
-                        elseif lastServerLeverConfirm >= attemptStart and (tick() - lastServerLeverConfirm) <= 3.5 then
+                        elseif lastServerLeverConfirm >= attemptStart and (tick() - lastServerLeverConfirm) <= 3.0 then
                             lastProgressTime = tick()
                             failCount = 0
-                        elseif (tick() - lastProgressTime) >= 3.5 then
+                        elseif (tick() - lastProgressTime) >= 3.0 then
                             failCount = failCount + 1
                             if hasLeverRemote then
                                 pcall(function() rmt.Exit.LeverEvent:FireServer(targetPt, false, requestId, myChar) end)
@@ -7125,8 +7687,8 @@ pcall(function()
                                 local curAccessible = isGateAccessible(bestGate)
                                 local hasGenAutomation = ghostRepairEXEnabled or ghostRepairEnabled or autoRepairEnabled
                                 if curFixed < 5 and not curAccessible and hasGenAutomation then
-                                    -- 5-gen match not yet unlocked at 4 gens: hand back to Generator Repair until 5th gen finishes or gate unlocks
-                                    unreadyLockout = true
+                                    -- Brief 10s yield back to Generator Repair instead of permanent lockout
+                                    unreadyLockoutUntil = tick() + 10.0
                                     failCount = 0
                                     autoLeverRetryStep = 0
                                     vdESPState.autoLeverEXWantsPriority = false
@@ -7137,12 +7699,11 @@ pcall(function()
                                     return
                                 end
 
-                                -- 3 fail attempts -> 2 second reset pause, then retry
                                 vdESPState.autoLeverEXPaused = true
                                 autoLeverHoldPos = nil
                                 vdESPState.autoLeverEXHoldPos = nil
                                 unlockMotion(myChar, myHrp, false, true)
-                                local pauseEnd = tick() + 2.0
+                                local pauseEnd = tick() + 1.5
                                 while tick() < pauseEnd and isStillRunning() and not isYieldedByOtherFeatures(myChar, targetPt) do
                                     task.wait(0.05)
                                 end
@@ -7152,8 +7713,16 @@ pcall(function()
                                 break
                             else
                                 autoLeverRetryStep = (autoLeverRetryStep + 1) % 3
-                                autoLeverHoldPos = computeUndergroundLeverPos(targetPt, targetModel)
+                                useSurface = (autoLeverRetryStep % 3) == 2
+                                autoLeverHoldPos = computeLeverTargetPos(targetPt, targetModel, useSurface)
                                 vdESPState.autoLeverEXHoldPos = autoLeverHoldPos
+                                autoLeverTransiting = true
+                                if vdESPState.microTransitTo then
+                                    vdESPState.microTransitTo(myChar, myHrp, autoLeverHoldPos, function()
+                                        return isStillRunning() and targetPt.Parent and not isYieldedByOtherFeatures(myChar, targetPt)
+                                    end, not useSurface, 6.5)
+                                end
+                                autoLeverTransiting = false
                                 attemptStart = tick()
                                 lastProgressTime = attemptStart
                                 startPullAttempt()
@@ -7177,7 +7746,7 @@ pcall(function()
     if vdESPState then
         vdESPState.autoLeverEXToggle = V_SurvivorEXSection:Toggle({
             Title = "Auto Lever EX",
-            Description = "0.0001s underground Exit Gate opener with priority over Ghost Gen EX when accessible or >= 4 gens fixed",
+            Description = "Underground/surface Exit Gate opener after 4-5 gens fixed or when lever is usable",
             Default = false,
             Callback = function(v)
                 if not vdESPState then return end
@@ -7185,14 +7754,45 @@ pcall(function()
                 if v then
                     autoLeverOrigCFrame = nil
                     sessionCompletedLevers = {}
-                    unreadyLockout = false
+                    unreadyLockoutUntil = 0
                     startAutoLeverEX()
                 else
-                    vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
-                    stopAutoLeverEX()
+                    vdESPState.autoLeverEXWantsPriority = false
+                    autoLeverHoldPos = nil
+                    vdESPState.autoLeverEXHoldPos = nil
+                    if not vdESPState.autoExitEXEnabled then
+                        vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
+                        stopAutoLeverEX()
+                    end
                 end
             end
         })
+
+        vdESPState.autoExitEXToggle = V_SurvivorEXSection:Toggle({
+            Title = "Auto Exit EX",
+            Description = "Automatically moves underground to an opened Exit Gate and escapes cleanly",
+            Default = true,
+            Callback = function(v)
+                if not vdESPState then return end
+                vdESPState.autoExitEXEnabled = v
+                if v then
+                    startAutoLeverEX()
+                else
+                    if not vdESPState.autoLeverEXEnabled then
+                        vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
+                        stopAutoLeverEX()
+                    end
+                end
+            end
+        })
+
+        if vdESPState.autoExitEXEnabled then
+            task.defer(function()
+                if isAnyLeverExitEnabled() then
+                    startAutoLeverEX()
+                end
+            end)
+        end
     end
 end)
 
@@ -10103,7 +10703,7 @@ pcall(function()
                             if vdESPState.setMovementBypass then
                                 vdESPState.setMovementBypass(myChar, false)
                             end
-                            local hasNextPriorityEX = ghostRepairEXEnabled or ghostRepairEnabled or (vdESPState.autoLeverEXEnabled and vdESPState.autoLeverEXWantsPriority)
+                            local hasNextPriorityEX = ghostRepairEXEnabled or ghostRepairEnabled or ((vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and vdESPState.autoLeverEXWantsPriority)
                             if ghostAutoReturn and rescueEXOriginalCFrame and not hasNextPriorityEX then
                                 if vdESPState.microTransitTo then
                                     vdESPState.microTransitTo(myChar, myHrp, rescueEXOriginalCFrame.Position, isSessionValid, false)
