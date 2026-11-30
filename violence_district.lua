@@ -131,7 +131,20 @@ local vdESPState = {
     safeTeleportStep = 3.5,
     fireDisableCollision = nil,
     fireEnableCollision = nil,
-    fireChangeAttribute = nil
+    fireChangeAttribute = nil,
+    matchEndEventUntil = 0,
+    matchSignalsBound = false,
+    cachedKillerChar = nil,
+    cachedKillerExpire = 0,
+    killerWeaponScanCache = setmetatable({}, { __mode = "k" }),
+    remoteCache = {},
+    remoteScanCooldown = {},
+    skillcheckCachedGui = nil,
+    skillcheckCachedCheck = nil,
+    skillcheckLastScanTick = 0,
+    isActualKillerFast = nil,
+    isLocalLobbyOrEnded = nil,
+    bindMatchEndSignals = nil
 }
 
 do
@@ -329,7 +342,64 @@ isPlayerKiller = checkPlayerKillerStatus
 autoRoleAdaptEnabled = false -- Default to false so it NEVER disables active user toggles
 local lastDetectedRole = nil
 
+vdESPState.isActualKillerFast = function()
+    local myChar = player.Character
+    if not myChar then return false end
+    if player.Team then
+        local tName = player.Team.Name:lower()
+        if tName:find("killer") or tName:find("slasher") then return true end
+        if tName:find("survivor") or tName:find("lobby") or tName:find("spectat") then return false end
+    end
+    if CollectionService then
+        if CollectionService:HasTag(myChar, "Killer") or CollectionService:HasTag(myChar, "Killers")
+            or CollectionService:HasTag(player, "Killer") or CollectionService:HasTag(player, "Killers") then
+            return true
+        end
+        if CollectionService:HasTag(myChar, "Survivor") or CollectionService:HasTag(myChar, "Survivors")
+            or CollectionService:HasTag(player, "Survivor") or CollectionService:HasTag(player, "Survivors") then
+            return false
+        end
+    end
+    if player:GetAttribute("IsKiller") == true or myChar:GetAttribute("IsKiller") == true
+        or player:GetAttribute("Killer") == true or myChar:GetAttribute("Killer") == true
+        or player:GetAttribute("killer") == true or myChar:GetAttribute("killer") == true then
+        return true
+    end
+    return false
+end
+
 vdESPState.hasGlobalMatchEnded = function()
+    if vdESPState and (vdESPState.matchEndEventUntil or 0) > tick() then
+        if ReplicatedStorage
+            and ReplicatedStorage:GetAttribute("RoundInProgress") == true
+            and player:GetAttribute("isspectating") ~= true
+            and player:GetAttribute("killerend") ~= true
+            and player:GetAttribute("spectate") ~= true
+            and player.Team
+            and (player.Team.Name == "Killer" or player.Team.Name == "Survivors") then
+            vdESPState.matchEndEventUntil = 0
+        else
+            return true
+        end
+    end
+
+    if ReplicatedStorage then
+        if ReplicatedStorage:GetAttribute("RoundInProgress") == false then
+            return true
+        end
+        local rState = ReplicatedStorage:GetAttribute("RankedState")
+        if rState == "Cancelled" or rState == "Completed" then
+            return true
+        end
+    end
+
+    if player:GetAttribute("isspectating") == true
+        or player:GetAttribute("killerend") == true
+        or player:GetAttribute("spectate") == true
+        or player:GetAttribute("spectatingplayer") ~= nil then
+        return true
+    end
+
     for _, root in ipairs({ workspace, ReplicatedStorage }) do
         if root then
             for _, attr in ipairs({ "GameOver", "MatchOver", "MatchEnded", "RoundEnded", "GameEnded", "RoundOver" }) do
@@ -355,7 +425,8 @@ vdESPState.hasGlobalMatchEnded = function()
             if gui:IsA("ScreenGui") and gui.Enabled then
                 local gLow = gui.Name:lower()
                 if not gLow:find("windui") and not gLow:find("skillcheck") and not gLow:find("riel") then
-                    if gLow:find("matchresult") or gLow:find("endscreen") or gLow:find("postgame") or gLow:find("gameover")
+                    if gLow == "results" or gLow == "endscreen"
+                        or gLow:find("matchresult") or gLow:find("endscreen") or gLow:find("postgame") or gLow:find("gameover")
                         or gLow:find("roundover") or gLow:find("roundend") or gLow:find("matchend") then
                         for _, child in ipairs(gui:GetChildren()) do
                             if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.X > 30 and child.AbsoluteSize.Y > 30 then
@@ -366,6 +437,27 @@ vdESPState.hasGlobalMatchEnded = function()
                 end
             end
         end
+    end
+    return false
+end
+
+vdESPState.isLocalLobbyOrEnded = function()
+    local myChar = player.Character
+    if not myChar or not myChar.Parent then return true end
+    if player.Team then
+        local tName = player.Team.Name:lower()
+        if tName:find("spectat") or tName:find("lobby") then
+            return true
+        end
+    end
+    if ReplicatedStorage and ReplicatedStorage:GetAttribute("RoundInProgress") == false then
+        return true
+    end
+    if vdESPState.hasGlobalMatchEnded() then
+        return true
+    end
+    if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player) then
+        return true
     end
     return false
 end
@@ -680,6 +772,119 @@ V_RoleSection:Toggle({
 })
 
 -- Background Auto-Role, Match-Finish Shutdown & Auto-ESP Monitor Thread (runs every 0.5 seconds)
+vdESPState.bindMatchEndSignals = function()
+    if vdESPState.matchSignalsBound then return end
+    vdESPState.matchSignalsBound = true
+
+    local function triggerImmediateMatchEnd(reasonText)
+        if vdESPState.matchActiveRole ~= nil and not vdESPState.matchFinishedHandled then
+            local prevRole = vdESPState.matchActiveRole
+            vdESPState.matchFinishedHandled = true
+            vdESPState.matchActiveRole = nil
+            vdESPState.lastAppliedRole = nil
+            vdESPState.lastAppliedEXRole = nil
+            vdESPState.lastAppliedKillerRole = nil
+            vdESPState.killerSawLivingSurvivor = false
+            vdESPState.killerNoSurvivorsSince = 0
+            task.spawn(function()
+                pcall(function()
+                    vdESPState.shutdownAllEXOnMatchEnd(
+                        (prevRole == "Killer") and (reasonText or "Match finished! Auto Catch EX turned OFF.") or (reasonText or "Match finished! All Survivor EX turned OFF.")
+                    )
+                end)
+            end)
+        end
+    end
+
+    pcall(function()
+        ReplicatedStorage:GetAttributeChangedSignal("RoundInProgress"):Connect(function()
+            local inProg = ReplicatedStorage:GetAttribute("RoundInProgress")
+            if inProg == true then
+                vdESPState.matchEndEventUntil = 0
+                vdESPState.matchFinishedHandled = false
+                vdESPState.cachedKillerChar = nil
+                vdESPState.cachedKillerExpire = 0
+            elseif inProg == false then
+                vdESPState.matchEndEventUntil = tick() + 10.0
+                triggerImmediateMatchEnd("Round ended! Automation turned OFF.")
+            end
+        end)
+
+        ReplicatedStorage:GetAttributeChangedSignal("RankedState"):Connect(function()
+            local rState = ReplicatedStorage:GetAttribute("RankedState")
+            if rState == "Cancelled" or rState == "Completed" then
+                vdESPState.matchEndEventUntil = tick() + 10.0
+                triggerImmediateMatchEnd("Ranked match ended! Automation turned OFF.")
+            elseif rState == "Intro" or rState == "Live" then
+                vdESPState.matchEndEventUntil = 0
+            end
+        end)
+    end)
+
+    pcall(function()
+        player:GetPropertyChangedSignal("Team"):Connect(function()
+            local t = player.Team
+            if t then
+                local low = t.Name:lower()
+                if low:find("spectat") or low:find("lobby") then
+                    triggerImmediateMatchEnd("Returned to Lobby! Automation turned OFF.")
+                elseif (low == "killer" or low:find("survivor"))
+                    and player:GetAttribute("isspectating") ~= true
+                    and player:GetAttribute("killerend") ~= true then
+                    vdESPState.matchEndEventUntil = 0
+                    vdESPState.cachedKillerChar = nil
+                    vdESPState.cachedKillerExpire = 0
+                end
+            end
+        end)
+
+        for _, attr in ipairs({ "isspectating", "killerend", "spectate", "IsDead", "HasEscaped", "spectatingplayer" }) do
+            pcall(function()
+                player:GetAttributeChangedSignal(attr):Connect(function()
+                    local val = player:GetAttribute(attr)
+                    if (attr == "spectatingplayer" and val ~= nil) or (attr ~= "spectatingplayer" and val == true) then
+                        if attr == "isspectating" or attr == "killerend" then
+                            vdESPState.matchEndEventUntil = tick() + 10.0
+                        end
+                        triggerImmediateMatchEnd("Entered Spectator/Endscreen! Automation turned OFF.")
+                    end
+                end)
+            end)
+        end
+    end)
+
+    pcall(function()
+        local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+        if remotesFolder then
+            local gameRemotes = remotesFolder:FindFirstChild("Game")
+            if gameRemotes then
+                for _, rName in ipairs({ "PlayEndscreen", "showresults", "verifyscripts" }) do
+                    local r = gameRemotes:FindFirstChild(rName)
+                    if r and r:IsA("RemoteEvent") then
+                        r.OnClientEvent:Connect(function()
+                            vdESPState.matchEndEventUntil = tick() + ((rName == "verifyscripts") and 5.0 or 12.0)
+                            triggerImmediateMatchEnd("Match ended! Returning to Lobby.")
+                        end)
+                    end
+                end
+            end
+            local roundRemote = remotesFolder:FindFirstChild("Round")
+            if roundRemote and roundRemote:IsA("RemoteEvent") then
+                roundRemote.OnClientEvent:Connect(function(inRound)
+                    if not inRound then
+                        vdESPState.matchEndEventUntil = tick() + 8.0
+                        triggerImmediateMatchEnd("Round finished! Returning to Lobby.")
+                    end
+                end)
+            end
+        end
+    end)
+end
+
+task.defer(function()
+    pcall(vdESPState.bindMatchEndSignals)
+end)
+
 task.spawn(function()
     while scriptRunning do
         pcall(function()
@@ -891,51 +1096,102 @@ getVDRemotes = function()
     }
 end
 
--- Resilient helper to locate DisableCollision remote
+-- Resilient & cached helper to locate DisableCollision remote (never spams ReplicatedStorage:GetDescendants)
 local function getDisableCollisionRemote()
+    local cached = vdESPState and vdESPState.remoteCache and vdESPState.remoteCache.DisableCollision
+    if cached and cached.Parent then return cached end
+
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
     if remotes then
         local col = remotes:FindFirstChild("Collision")
         if col and col:FindFirstChild("DisableCollision") then
+            if vdESPState and vdESPState.remoteCache then
+                vdESPState.remoteCache.DisableCollision = col.DisableCollision
+            end
             return col.DisableCollision
         end
     end
+
+    local now = tick()
+    local lastScan = (vdESPState and vdESPState.remoteScanCooldown and vdESPState.remoteScanCooldown.DisableCollision) or 0
+    if (now - lastScan) < 8.0 then return nil end
+    if vdESPState and vdESPState.remoteScanCooldown then
+        vdESPState.remoteScanCooldown.DisableCollision = now
+    end
+
     for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
         if desc.Name == "DisableCollision" and (desc:IsA("RemoteEvent") or desc:IsA("UnreliableRemoteEvent")) then
+            if vdESPState and vdESPState.remoteCache then
+                vdESPState.remoteCache.DisableCollision = desc
+            end
             return desc
         end
     end
     return nil
 end
 
--- Resilient helper to locate EnableCollision remote
+-- Resilient & cached helper to locate EnableCollision remote
 local function getEnableCollisionRemote()
+    local cached = vdESPState and vdESPState.remoteCache and vdESPState.remoteCache.EnableCollision
+    if cached and cached.Parent then return cached end
+
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
     if remotes then
         local col = remotes:FindFirstChild("Collision")
         if col and col:FindFirstChild("EnableCollision") then
+            if vdESPState and vdESPState.remoteCache then
+                vdESPState.remoteCache.EnableCollision = col.EnableCollision
+            end
             return col.EnableCollision
         end
     end
+
+    local now = tick()
+    local lastScan = (vdESPState and vdESPState.remoteScanCooldown and vdESPState.remoteScanCooldown.EnableCollision) or 0
+    if (now - lastScan) < 8.0 then return nil end
+    if vdESPState and vdESPState.remoteScanCooldown then
+        vdESPState.remoteScanCooldown.EnableCollision = now
+    end
+
     for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
         if desc.Name == "EnableCollision" and (desc:IsA("RemoteEvent") or desc:IsA("UnreliableRemoteEvent")) then
+            if vdESPState and vdESPState.remoteCache then
+                vdESPState.remoteCache.EnableCollision = desc
+            end
             return desc
         end
     end
     return nil
 end
 
--- Resilient helper to locate Mechanics.ChangeAttribute remote
+-- Resilient & cached helper to locate Mechanics.ChangeAttribute remote
 local function getChangeAttributeRemote()
+    local cached = vdESPState and vdESPState.remoteCache and vdESPState.remoteCache.ChangeAttribute
+    if cached and cached.Parent then return cached end
+
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
     if remotes then
         local mech = remotes:FindFirstChild("Mechanics")
         if mech and mech:FindFirstChild("ChangeAttribute") then
+            if vdESPState and vdESPState.remoteCache then
+                vdESPState.remoteCache.ChangeAttribute = mech.ChangeAttribute
+            end
             return mech.ChangeAttribute
         end
     end
+
+    local now = tick()
+    local lastScan = (vdESPState and vdESPState.remoteScanCooldown and vdESPState.remoteScanCooldown.ChangeAttribute) or 0
+    if (now - lastScan) < 8.0 then return nil end
+    if vdESPState and vdESPState.remoteScanCooldown then
+        vdESPState.remoteScanCooldown.ChangeAttribute = now
+    end
+
     for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
         if desc.Name == "ChangeAttribute" and (desc:IsA("RemoteEvent") or desc:IsA("UnreliableRemoteEvent")) then
+            if vdESPState and vdESPState.remoteCache then
+                vdESPState.remoteCache.ChangeAttribute = desc
+            end
             return desc
         end
     end
@@ -987,23 +1243,35 @@ isEntityInLobbyOrSpectating = function(char, plr)
     plr = plr or (char and Players:GetPlayerFromCharacter(char))
 
     if plr then
+        if plr.Team then
+            local tName = plr.Team.Name:lower()
+            if tName:find("spectat") or tName:find("lobby") then
+                return true
+            end
+        end
         if plr:GetAttribute("InLobby") == true or plr:GetAttribute("Lobby") == true
-            or plr:GetAttribute("Spectating") == true or plr:GetAttribute("Spectator") == true then
+            or plr:GetAttribute("Spectating") == true or plr:GetAttribute("Spectator") == true
+            or plr:GetAttribute("spectate") == true or plr:GetAttribute("spectatingplayer") ~= nil
+            or plr:GetAttribute("isspectating") == true or plr:GetAttribute("killerend") == true then
             return true
         end
         if plr:GetAttribute("IsDead") == true or plr:GetAttribute("Sacrificed") == true
-            or plr:GetAttribute("HasEscaped") == true or plr:GetAttribute("Escaped") == true then
+            or plr:GetAttribute("HasEscaped") == true or plr:GetAttribute("Escaped") == true
+            or plr:GetAttribute("RankedFinishOrder") ~= nil then
             return true
         end
     end
 
     if char then
         if char:GetAttribute("InLobby") == true or char:GetAttribute("Lobby") == true
-            or char:GetAttribute("Spectating") == true or char:GetAttribute("Spectator") == true then
+            or char:GetAttribute("Spectating") == true or char:GetAttribute("Spectator") == true
+            or char:GetAttribute("spectate") == true
+            or char:GetAttribute("isspectating") == true or char:GetAttribute("killerend") == true then
             return true
         end
         if char:GetAttribute("IsDead") == true or char:GetAttribute("Sacrificed") == true
-            or char:GetAttribute("HasEscaped") == true or char:GetAttribute("Escaped") == true then
+            or char:GetAttribute("HasEscaped") == true or char:GetAttribute("Escaped") == true
+            or char:GetAttribute("RankedFinishOrder") ~= nil then
             return true
         end
         local lobby = workspace:FindFirstChild("Lobby")
@@ -1328,13 +1596,27 @@ isCharacterKiller = function(char, plr)
         end
     end
 
-    -- 7. Held items in hand or back
-    for _, desc in ipairs(char:GetDescendants()) do
-        if desc:IsA("BasePart") then
-            local dName = desc.Name:lower()
-            if dName == "cleaver" or dName == "machete" or dName == "chainsaw" or dName == "killerweapon" or dName:find("slasherknife") then
-                return true
+    -- 7. Held items in hand or back (cached 1.5s per character to eliminate per-frame GetDescendants spikes)
+    local nowClock = tick()
+    local scanEntry = vdESPState and vdESPState.killerWeaponScanCache and vdESPState.killerWeaponScanCache[char]
+    if scanEntry and nowClock < scanEntry.exp then
+        if scanEntry.res then return true end
+    else
+        local foundWeapon = false
+        for _, desc in ipairs(char:GetDescendants()) do
+            if desc:IsA("BasePart") then
+                local dName = desc.Name:lower()
+                if dName == "cleaver" or dName == "machete" or dName == "chainsaw" or dName == "killerweapon" or dName:find("slasherknife") then
+                    foundWeapon = true
+                    break
+                end
             end
+        end
+        if vdESPState and vdESPState.killerWeaponScanCache then
+            vdESPState.killerWeaponScanCache[char] = { res = foundWeapon, exp = nowClock + 1.5 }
+        end
+        if foundWeapon then
+            return true
         end
     end
 
@@ -1365,10 +1647,29 @@ getKiller = function()
         return myChar
     end
 
+    local now = tick()
+    local cached = vdESPState and vdESPState.cachedKillerChar
+    if cached ~= nil and now < ((vdESPState and vdESPState.cachedKillerExpire) or 0) then
+        if cached and cached.Parent and cached ~= myChar and cached:IsDescendantOf(workspace) then
+            local cPlr = Players:GetPlayerFromCharacter(cached)
+            if not isEntityInLobbyOrSpectating(cached, cPlr) then
+                return cached
+            end
+        end
+        vdESPState.cachedKillerChar = nil
+    elseif vdESPState and vdESPState.cachedKillerNullExpire and now < vdESPState.cachedKillerNullExpire then
+        return nil
+    end
+
     -- 1. Check all other players in Players
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= player and plr.Character and plr.Character ~= myChar then
             if isCharacterKiller(plr.Character, plr) then
+                if vdESPState then
+                    vdESPState.cachedKillerChar = plr.Character
+                    vdESPState.cachedKillerExpire = now + 1.5
+                    vdESPState.cachedKillerNullExpire = 0
+                end
                 return plr.Character
             end
         end
@@ -1386,17 +1687,34 @@ getKiller = function()
             end
         end
     end)
-    if taggedKiller then return taggedKiller end
+    if taggedKiller then
+        if vdESPState then
+            vdESPState.cachedKillerChar = taggedKiller
+            vdESPState.cachedKillerExpire = now + 1.5
+            vdESPState.cachedKillerNullExpire = 0
+        end
+        return taggedKiller
+    end
 
     -- 3. Check workspace top-level models
     for _, obj in ipairs(workspace:GetChildren()) do
         if obj:IsA("Model") and obj ~= myChar and obj:IsDescendantOf(workspace) and not Players:GetPlayerFromCharacter(obj) then
             if isCharacterKiller(obj) then
+                if vdESPState then
+                    vdESPState.cachedKillerChar = obj
+                    vdESPState.cachedKillerExpire = now + 1.5
+                    vdESPState.cachedKillerNullExpire = 0
+                end
                 return obj
             end
         end
     end
 
+    if vdESPState then
+        vdESPState.cachedKillerChar = nil
+        vdESPState.cachedKillerExpire = 0
+        vdESPState.cachedKillerNullExpire = now + 0.30
+    end
     return nil
 end
 
@@ -1407,6 +1725,22 @@ isCharacterSurvivor = function(char, plr)
     if char == player.Character then return false end
     plr = plr or Players:GetPlayerFromCharacter(char)
 
+    -- Exclude Lobby/Spectator fast
+    if isEntityInLobbyOrSpectating(char, plr) then
+        return false
+    end
+
+    -- Fast explicit team verification before expensive scans
+    if plr and plr.Team then
+        local tName = plr.Team.Name:lower()
+        if tName == "killer" or tName:find("killer") or tName:find("slasher") then
+            return false
+        end
+        if tName == "survivors" or tName:find("survivor") then
+            return true
+        end
+    end
+
     -- Under no circumstance can the Killer be classified as a Survivor
     if isCharacterKiller(char, plr) then
         return false
@@ -1416,26 +1750,10 @@ isCharacterSurvivor = function(char, plr)
         return false
     end
 
-    -- Exclude Lobby/Spectator
-    if isEntityInLobbyOrSpectating(char, plr) then
-        return false
-    end
-
     -- RANKED MODE GUARANTEE:
     -- If local player is the Killer, any other living character in workspace not in lobby IS a Survivor!
     if isPlayerKiller and isPlayerKiller() then
         return true
-    end
-
-    -- If player is on Killer team
-    if plr and plr.Team then
-        local tName = plr.Team.Name:lower()
-        if tName == "killer" or tName:find("killer") or tName:find("slasher") then
-            return false
-        end
-        if tName == "survivors" or tName:find("survivor") then
-            return true
-        end
     end
 
     -- CollectionService tags
@@ -1580,6 +1898,14 @@ local function onMatchOrCharacterReset()
         vdESPState.lastACAnchorTick = 0
         vdESPState.transitMonitoringAnchor = false
         vdESPState.testUndergroundHoldPos = nil
+        vdESPState.cachedKillerChar = nil
+        vdESPState.cachedKillerExpire = 0
+        vdESPState.cachedKillerNullExpire = 0
+        vdESPState.killerWeaponScanCache = setmetatable({}, { __mode = "k" })
+        vdESPState.skillcheckCachedGui = nil
+        vdESPState.skillcheckCachedCheck = nil
+        vdESPState.skillcheckLastScanTick = 0
+        vdESPState.aimNullSearchUntil = 0
     end
     lastCapturedRepairRequestId = nil
     lastCapturedGenModel = nil
@@ -1635,6 +1961,12 @@ pcall(function()
                 end
             end
         end
+        local nowClock = tick()
+        local capCache = vdESPState._capDescCache
+        if capCache and capCache.char == myChar and nowClock < (capCache.exp or 0) then
+            return capCache.res == true
+        end
+        local constraintBound = false
         for _, desc in ipairs(myChar:GetDescendants()) do
             if desc:IsA("RopeConstraint") or desc:IsA("AlignPosition") or desc:IsA("SpringConstraint") or desc:IsA("RodConstraint") then
                 local hitBound = false
@@ -1654,11 +1986,13 @@ pcall(function()
                     end
                 end)
                 if hitBound then
-                    return true
+                    constraintBound = true
+                    break
                 end
             end
         end
-        return false
+        vdESPState._capDescCache = { char = myChar, exp = nowClock + 0.20, res = constraintBound }
+        return constraintBound
     end
 
     local function buildExcludeList(extraExclude)
@@ -2291,7 +2625,7 @@ local killerESPHighlight = nil
 local killerESPBillboard = nil
 local lastTrackedKiller = nil
 
-cleanKillerESP = function()
+cleanKillerESP = function(forceWorkspaceSweep)
     if killerESPHighlight then
         pcall(function() killerESPHighlight:Destroy() end)
         killerESPHighlight = nil
@@ -2301,13 +2635,15 @@ cleanKillerESP = function()
         killerESPBillboard = nil
     end
     lastTrackedKiller = nil
-    pcall(function()
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj.Name == "KillerESPHighlight" or obj.Name == "KillerESPBillboard" then
-                pcall(function() obj:Destroy() end)
+    if forceWorkspaceSweep then
+        pcall(function()
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj.Name == "KillerESPHighlight" or obj.Name == "KillerESPBillboard" then
+                    pcall(function() obj:Destroy() end)
+                end
             end
-        end
-    end)
+        end)
+    end
 end
 
 vdESPState.killerToggle = V_ESPSection:Toggle({
@@ -2317,29 +2653,34 @@ vdESPState.killerToggle = V_ESPSection:Toggle({
     Callback = function(v)
         killerESPEnabled = v
         if not v then
-            cleanKillerESP()
+            cleanKillerESP(true)
             return
         end
     end
 })
 
--- Permanent Autonomous Background Supervisor (Never crashes, automatically re-attaches across new matches)
+-- Permanent Autonomous Background Supervisor (Zero idle workspace scans; automatically re-attaches across matches)
 task.spawn(function()
+    local wasCleaned = true
     while scriptRunning do
-        if killerESPEnabled then
-            pcall(function()
+        if killerESPEnabled and not (vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) then
+            local ok = pcall(function()
                 local myChar = player.Character
                 local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
                 local isLocalKiller = isPlayerKiller and isPlayerKiller()
 
                 -- If local player is Killer, Killer ESP is not needed
                 if isLocalKiller then
-                    cleanKillerESP()
+                    if not wasCleaned then
+                        cleanKillerESP(false)
+                        wasCleaned = true
+                    end
                     return
                 end
 
                 local killer = getKiller()
                 if killer and killer.Parent and killer:IsDescendantOf(workspace) and killer:FindFirstChild("HumanoidRootPart") and myHrp then
+                    wasCleaned = false
                     local kHrp = killer.HumanoidRootPart
                     local dist = (myHrp.Position - kHrp.Position).Magnitude
 
@@ -2351,7 +2692,7 @@ task.spawn(function()
 
                     -- Rebind if killer instance changed (new match / new killer)
                     if lastTrackedKiller ~= killer then
-                        cleanKillerESP()
+                        cleanKillerESP(false)
                         lastTrackedKiller = killer
                     end
 
@@ -2422,13 +2763,20 @@ task.spawn(function()
                         end
                     end
                 else
-                    cleanKillerESP()
+                    if not wasCleaned then
+                        cleanKillerESP(false)
+                        wasCleaned = true
+                    end
                 end
             end)
+            task.wait(0.25)
         else
-            cleanKillerESP()
+            if not wasCleaned then
+                cleanKillerESP(false)
+                wasCleaned = true
+            end
+            task.wait(0.45)
         end
-        task.wait(0.2)
     end
 end)
 -- ============================================================
@@ -2467,16 +2815,50 @@ vdESPState.genToggle = V_ESPSection:Toggle({
         task.spawn(function()
             while genESPEnabled do
                 cleanGenESP()
-                local myChar = player.Character
-                local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
-                local CollectionService = game:GetService("CollectionService")
+                if vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then
+                    task.wait(0.8)
+                else
+                    local myChar = player.Character
+                    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
 
-                local processedModels = {}
+                    local candidateGens = {}
+                    local processedModels = {}
+                    local function addGenCandidate(m)
+                        if m and isGeneratorModel(m) and not processedModels[m] then
+                            processedModels[m] = true
+                            table.insert(candidateGens, m)
+                        end
+                    end
 
-                for _, obj in ipairs(workspace:GetDescendants()) do
-                    if not genESPEnabled then break end
-                    if isGeneratorModel(obj) and not processedModels[obj] then
-                        processedModels[obj] = true
+                    local mapFolder = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
+                    if mapFolder then
+                        for _, folderName in ipairs({ "Generators", "new Generators" }) do
+                            local gensFolder = mapFolder:FindFirstChild(folderName)
+                            if gensFolder then
+                                for _, g in ipairs(gensFolder:GetChildren()) do
+                                    addGenCandidate(g)
+                                end
+                            end
+                        end
+                    end
+                    if #candidateGens == 0 and CollectionService then
+                        pcall(function()
+                            for _, pt in ipairs(CollectionService:GetTagged("GeneratorPoint")) do
+                                if pt and pt.Parent then
+                                    addGenCandidate(pt:FindFirstAncestorOfClass("Model") or pt.Parent)
+                                end
+                            end
+                        end)
+                    end
+                    if #candidateGens == 0 then
+                        for _, obj in ipairs(workspace:GetDescendants()) do
+                            if not genESPEnabled then break end
+                            addGenCandidate(obj)
+                        end
+                    end
+
+                    for _, obj in ipairs(candidateGens) do
+                        if not genESPEnabled then break end
                         local primary = obj.PrimaryPart or obj:FindFirstChild("GeneratorBody") or obj:FindFirstChildWhichIsA("BasePart")
                         if primary and myHrp then
                             local dist = (myHrp.Position - primary.Position).Magnitude
@@ -2532,8 +2914,8 @@ vdESPState.genToggle = V_ESPSection:Toggle({
                             table.insert(genESPObjects, bb)
                         end
                     end
+                    task.wait(2)
                 end
-                task.wait(2)
             end
             cleanGenESP()
         end)
@@ -2546,7 +2928,7 @@ vdESPState.genToggle = V_ESPSection:Toggle({
 local survivorESPEnabled = false
 local survivorESPObjects = {}
 
-cleanSurvivorESP = function()
+cleanSurvivorESP = function(forceWorkspaceSweep)
     for _, item in ipairs(survivorESPObjects) do
         pcall(function() item:Destroy() end)
     end
@@ -2559,13 +2941,15 @@ cleanSurvivorESP = function()
             end
         end
     end
-    pcall(function()
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj.Name == "SurvivorESPHighlight" or obj.Name == "SurvivorESPBillboard" then
-                pcall(function() obj:Destroy() end)
+    if forceWorkspaceSweep then
+        pcall(function()
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj.Name == "SurvivorESPHighlight" or obj.Name == "SurvivorESPBillboard" then
+                    pcall(function() obj:Destroy() end)
+                end
             end
-        end
-    end)
+        end)
+    end
 end
 
 vdESPState.survivorToggle = V_ESPSection:Toggle({
@@ -2575,17 +2959,28 @@ vdESPState.survivorToggle = V_ESPSection:Toggle({
     Callback = function(v)
         survivorESPEnabled = v
         if not v then
-            cleanSurvivorESP()
+            cleanSurvivorESP(true)
             return
         end
     end
 })
 
--- Permanent Autonomous Background Supervisor (Always tracks all players & bots; renders ESP when enabled)
+-- Permanent Autonomous Background Supervisor (Lightweight in Lobby; tracks active survivors during matches)
 task.spawn(function()
+    local lobbyCleaned = false
     while scriptRunning do
-        pcall(function()
-            local myChar = player.Character
+        local inLobby = vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()
+        if inLobby then
+            if not lobbyCleaned then
+                cleanSurvivorESP(false)
+                trackedSurvivors = {}
+                lobbyCleaned = true
+            end
+            task.wait(0.70)
+        else
+            lobbyCleaned = false
+            pcall(function()
+                local myChar = player.Character
             local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local isKiller = isPlayerKiller and isPlayerKiller()
             local killerChar = isKiller and myChar or (getKiller and getKiller())
@@ -2790,7 +3185,10 @@ task.spawn(function()
                 end
             end
         end)
-        task.wait(0.3)
+            local needsFastTrack = survivorESPEnabled or autoCatchEnabled or autoCatchEXEnabled
+                or autoHookSurvivorEnabled or autoSaveEnabled or (vdESPState and vdESPState.rescueEXEnabled)
+            task.wait(needsFastTrack and 0.30 or 0.75)
+        end
     end
 end)
 
@@ -2800,18 +3198,20 @@ end)
 do
     local hookESPObjects = {}
 
-    local function cleanHookESP()
+    local function cleanHookESP(forceWorkspaceSweep)
         for _, item in ipairs(hookESPObjects) do
             pcall(function() item:Destroy() end)
         end
         hookESPObjects = {}
-        pcall(function()
-            for _, obj in ipairs(workspace:GetDescendants()) do
-                if obj.Name == "HookESPHighlight" or obj.Name == "HookESPBillboard" then
-                    pcall(function() obj:Destroy() end)
+        if forceWorkspaceSweep then
+            pcall(function()
+                for _, obj in ipairs(workspace:GetDescendants()) do
+                    if obj.Name == "HookESPHighlight" or obj.Name == "HookESPBillboard" then
+                        pcall(function() obj:Destroy() end)
+                    end
                 end
-            end
-        end)
+            end)
+        end
     end
     vdESPState.cleanHookESP = cleanHookESP
 
@@ -2929,14 +3329,17 @@ do
         Callback = function(v)
             vdESPState.hookESPEnabled = v
             if not v then
-                cleanHookESP()
+                cleanHookESP(true)
                 return
             end
 
             task.spawn(function()
                 while vdESPState.hookESPEnabled and scriptRunning do
                     pcall(function()
-                        cleanHookESP()
+                        cleanHookESP(false)
+                        if vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then
+                            return
+                        end
                         local myChar = player.Character
                         local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
                         if not myHrp then return end
@@ -3276,10 +3679,38 @@ local function isGuiElementTrulyVisible(elem, rootGui)
     return true
 end
 
--- Helper to find active SkillCheck Gui in PlayerGui (Universal PC, Console, & Delta/Fluxus Mobile)
+-- Helper to find active SkillCheck Gui in PlayerGui (Cached O(1) fast-path so RenderStepped never scans tree idle)
 local function getActiveSkillCheckGui()
+    if vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then
+        return nil, nil
+    end
     local pg = player:FindFirstChild("PlayerGui")
     if not pg then return nil, nil end
+
+    if vdESPState and vdESPState.skillcheckCachedGui and vdESPState.skillcheckCachedCheck then
+        local cg = vdESPState.skillcheckCachedGui
+        local cc = vdESPState.skillcheckCachedCheck
+        if cg.Parent == pg and cc.Parent then
+            if (not cg:IsA("ScreenGui") or cg.Enabled) and isGuiElementTrulyVisible(cc, cg) then
+                return cg, cc
+            end
+            -- Cache is valid but prompt is currently hidden: re-scan at most every 0.35s
+            if (os.clock() - (vdESPState.skillcheckLastScanTick or 0)) < 0.35 then
+                return nil, nil
+            end
+        else
+            vdESPState.skillcheckCachedGui = nil
+            vdESPState.skillcheckCachedCheck = nil
+        end
+    end
+
+    local nowClock = os.clock()
+    if vdESPState and (nowClock - (vdESPState.skillcheckLastScanTick or 0)) < 0.25 then
+        return nil, nil
+    end
+    if vdESPState then
+        vdESPState.skillcheckLastScanTick = nowClock
+    end
 
     local candidateGuiNames = {
         "SkillCheckPromptGui",
@@ -3296,21 +3727,33 @@ local function getActiveSkillCheckGui()
         if gui and (gui:IsA("ScreenGui") or gui:IsA("BillboardGui")) then
             if not gui:IsA("ScreenGui") or gui.Enabled then
                 local check = gui:FindFirstChild("Check", true) or gui:FindFirstChild("Wheel", true) or gui:FindFirstChild("SkillCheck", true)
-                if check and isGuiElementTrulyVisible(check, gui) then
-                    return gui, check
+                if check then
+                    if vdESPState then
+                        vdESPState.skillcheckCachedGui = gui
+                        vdESPState.skillcheckCachedCheck = check
+                    end
+                    if isGuiElementTrulyVisible(check, gui) then
+                        return gui, check
+                    end
                 end
             end
         end
     end
 
-    -- Dynamic fallback: search all enabled ScreenGuis with "skill" or "qte" in their name (excluding player controls / HUD)
+    -- Dynamic fallback: search enabled ScreenGuis with "skill" or "qte" in their name
     for _, gui in ipairs(pg:GetChildren()) do
         if gui:IsA("ScreenGui") and gui.Enabled then
             local gName = gui.Name:lower()
             if (gName:find("skill") or gName:find("qte")) and not gName:find("mob") and not gName:find("hud") and not gName:find("control") and not gName:find("progress") then
                 local check = gui:FindFirstChild("Check", true) or gui:FindFirstChild("Wheel", true) or gui:FindFirstChild("SkillCheck", true)
-                if check and isGuiElementTrulyVisible(check, gui) then
-                    return gui, check
+                if check then
+                    if vdESPState then
+                        vdESPState.skillcheckCachedGui = gui
+                        vdESPState.skillcheckCachedCheck = check
+                    end
+                    if isGuiElementTrulyVisible(check, gui) then
+                        return gui, check
+                    end
                 end
             end
         end
@@ -4054,10 +4497,17 @@ end
 -- Background Camera & Movement Supervisor
 task.spawn(function()
     while true do
-        task.wait(0.25)
+        task.wait(0.35)
         pcall(function()
+            if vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then
+                return
+            end
             local myChar = player.Character
             if myChar and myChar:IsDescendantOf(workspace) then
+                -- Skip during round intro cutscene until RoundScriptsActive unlocks controls
+                if myChar:GetAttribute("RoundScriptsActive") == false then
+                    return
+                end
                 local isRep = myChar:GetAttribute("isRepairing") == true
                 local isHeal = myChar:GetAttribute("isHealing") == true
                 local isVault = myChar:GetAttribute("isVaulting") == true
@@ -6057,17 +6507,7 @@ local function startGhostRepairEXThread()
         end
     end)
 
-    -- 2. Ultra-fast 0.0001s Real-Position Checker & Spam Teleport Loop
-    task.spawn(function()
-        while checkEXActive() do
-            if not isPosYieldedByOtherFeature() then
-                pcall(function()
-                    enforceEXUndergroundPos(0.25)
-                end)
-            end
-            task.wait(0.0001)
-        end
-    end)
+    -- (Stepped + Heartbeat handle pre/post-simulation underground locks cleanly without a redundant 3rd 0.0001s thread)
 
     -- 3. Main EX Generator Lock, Purple Marker & Repair Thread
     task.spawn(function()
@@ -9831,13 +10271,7 @@ pcall(function()
             end)
         end)
 
-        -- 0.0001s real-position underground checker while fleeing/hiding stationary
-        task.spawn(function()
-            while isFleeValid() do
-                pcall(function() enforceFleeUndergroundPos(0.25) end)
-                task.wait(0.0001)
-            end
-        end)
+        -- (fleeSteppedConn + fleeHeartbeatConn already enforce underground lock without redundant 3rd spin loop)
 
         -- Background cache & anti-rollback smooth underground glide manager
         task.spawn(function()
@@ -10378,13 +10812,6 @@ pcall(function()
                 return
             end
             pcall(function() enforceFleeKnockUndergroundPos(0.25) end)
-        end)
-
-        task.spawn(function()
-            while isSessionValid() do
-                pcall(function() enforceFleeKnockUndergroundPos(0.25) end)
-                task.wait(0.0001)
-            end
         end)
 
         task.spawn(function()
@@ -11440,15 +11867,7 @@ pcall(function()
             end)
         end)
 
-        -- 2. Ultra-fast 0.0001s Real-Position Checker & Spam Underground Teleport Loop
-        task.spawn(function()
-            while isSessionValid() do
-                pcall(function()
-                    enforceRescueEXUndergroundPos(0.25)
-                end)
-                task.wait(0.0001)
-            end
-        end)
+        -- (rescueEXSteppedConn + rescueEXHeartbeatConn already enforce underground lock without a redundant 3rd spin loop)
 
         -- 3. Main Hooked Teammate Detector & 3-Fail -> 2s Pause Anti-Stall Unhook Thread
         task.spawn(function()
@@ -13110,70 +13529,80 @@ V_ServerRemotesSection:Button({
     end
 })
 
--- Continuous Server Attribute & Collision Maintenance Loop
+-- Continuous Server Attribute & Collision Maintenance Loop (Sleeps cleanly when idle / in Lobby)
 task.spawn(function()
     while scriptRunning do
-        pcall(function()
-            local myChar = player.Character
-            if not myChar then return end
+        local anyEnabled = serverDisableCollisionEnabled
+            or serverCrouchEnabled
+            or serverSpeedboostEnabled
+            or serverNoStunEnabled
+            or antiCarryEnabled
+            or antiImmobileEnabled
+        if not anyEnabled or (vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) then
+            task.wait(0.60)
+        else
+            pcall(function()
+                local myChar = player.Character
+                if not myChar then return end
 
-            -- 1. Server collision maintenance (strictly manual toggle)
-            if serverDisableCollisionEnabled then
-                fireDisableCollision()
-            end
+                -- 1. Server collision maintenance (strictly manual toggle)
+                if serverDisableCollisionEnabled then
+                    fireDisableCollision()
+                end
 
-            -- 2. Server Crouch maintenance
-            if serverCrouchEnabled then
-                if myChar:GetAttribute("Crouchingserver") ~= true then
-                    fireChangeAttribute("Crouchingserver", true)
+                -- 2. Server Crouch maintenance
+                if serverCrouchEnabled then
+                    if myChar:GetAttribute("Crouchingserver") ~= true then
+                        fireChangeAttribute("Crouchingserver", true)
+                    end
                 end
-            end
 
-            -- 3. Speedboost maintenance
-            if serverSpeedboostEnabled then
-                local currentBoost = myChar:GetAttribute("speedboost")
-                if currentBoost ~= speedboostMultiplier then
-                    fireChangeAttribute("speedboost", speedboostMultiplier)
+                -- 3. Speedboost maintenance
+                if serverSpeedboostEnabled then
+                    local currentBoost = myChar:GetAttribute("speedboost")
+                    if currentBoost ~= speedboostMultiplier then
+                        fireChangeAttribute("speedboost", speedboostMultiplier)
+                    end
                 end
-            end
 
-            -- 4. No-Stun maintenance
-            if serverNoStunEnabled then
-                if myChar:GetAttribute("nostun") ~= true then
-                    fireChangeAttribute("nostun", true)
+                -- 4. No-Stun maintenance
+                if serverNoStunEnabled then
+                    if myChar:GetAttribute("nostun") ~= true then
+                        fireChangeAttribute("nostun", true)
+                    end
+                    if myChar:GetAttribute("isStunned") == true or myChar:GetAttribute("IsStunned") == true or myChar:GetAttribute("Stunned") == true then
+                        fireChangeAttribute("isStunned", false)
+                        fireChangeAttribute("IsStunned", false)
+                        fireChangeAttribute("Stunned", false)
+                        fireChangeAttribute("nostun", true)
+                    end
                 end
-                if myChar:GetAttribute("isStunned") == true or myChar:GetAttribute("IsStunned") == true or myChar:GetAttribute("Stunned") == true then
-                    fireChangeAttribute("isStunned", false)
-                    fireChangeAttribute("IsStunned", false)
-                    fireChangeAttribute("Stunned", false)
-                    fireChangeAttribute("nostun", true)
-                end
-            end
 
-            -- 5. Anti-Carry maintenance
-            if antiCarryEnabled then
-                if myChar:GetAttribute("IsCarried") == true or myChar:GetAttribute("isCarried") == true or myChar:GetAttribute("BeingCarried") == true then
-                    fireChangeAttribute("IsCarried", false)
-                    fireChangeAttribute("isCarried", false)
-                    fireChangeAttribute("BeingCarried", false)
+                -- 5. Anti-Carry maintenance
+                if antiCarryEnabled then
+                    if myChar:GetAttribute("IsCarried") == true or myChar:GetAttribute("isCarried") == true or myChar:GetAttribute("BeingCarried") == true then
+                        fireChangeAttribute("IsCarried", false)
+                        fireChangeAttribute("isCarried", false)
+                        fireChangeAttribute("BeingCarried", false)
+                    end
                 end
-            end
 
-            -- 6. Anti-Immobile / Anti-Root maintenance (never fire when chained, hooked, or carried)
-            local isCapturedNow = (isCharacterHooked and isCharacterHooked(myChar))
-                or (vdESPState and vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar))
-                or myChar:GetAttribute("IsHooked") == true
-                or myChar:GetAttribute("IsCarried") == true
-                or myChar:GetAttribute("BeingCarried") == true
-            if antiImmobileEnabled and not isCapturedNow then
-                if myChar:GetAttribute("Immobile") == true or myChar:GetAttribute("Rooted") == true or myChar:GetAttribute("Trapped") == true then
-                    fireChangeAttribute("Immobile", false)
-                    fireChangeAttribute("Rooted", false)
-                    fireChangeAttribute("Trapped", false)
+                -- 6. Anti-Immobile / Anti-Root maintenance (never fire when chained, hooked, or carried)
+                local isCapturedNow = (isCharacterHooked and isCharacterHooked(myChar))
+                    or (vdESPState and vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar))
+                    or myChar:GetAttribute("IsHooked") == true
+                    or myChar:GetAttribute("IsCarried") == true
+                    or myChar:GetAttribute("BeingCarried") == true
+                if antiImmobileEnabled and not isCapturedNow then
+                    if myChar:GetAttribute("Immobile") == true or myChar:GetAttribute("Rooted") == true or myChar:GetAttribute("Trapped") == true then
+                        fireChangeAttribute("Immobile", false)
+                        fireChangeAttribute("Rooted", false)
+                        fireChangeAttribute("Trapped", false)
+                    end
                 end
-            end
-        end)
-        task.wait(0.25)
+            end)
+            task.wait(0.25)
+        end
     end
 end)
 
@@ -13184,11 +13613,32 @@ local lastServerUnfreezeTick = 0
 
 local function performInstantUnfreeze()
     if not scriptRunning then return end
+    if vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then return end
     local char = player.Character
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
     local hrp = char:FindFirstChild("HumanoidRootPart")
     if not hum or not hrp or hum.Health <= 0 then return end
+
+    -- Ultra-fast O(1) short-circuit: exit immediately when character has zero anchor/root/velocity freeze flags
+    local hasFreezeFlag = hrp.Anchored
+        or char:GetAttribute("AC_ServerAnchor") ~= nil
+        or char:GetAttribute("Rooted") == true
+        or char:GetAttribute("Immobile") == true
+        or char:GetAttribute("MovementLocked") == true
+        or char:GetAttribute("Trapped") == true
+        or char:GetAttribute("cantupdatespeed") == true
+        or (hum.Health > 50 and (hum.PlatformStand or hum.Sit or hum.WalkSpeed < 8))
+    if not hasFreezeFlag then
+        local exGlidingFast = vdESPState and (vdESPState.autoFleeBlocking or vdESPState.fleeKnockEXBlocking)
+        if exGlidingFast or hum.MoveDirection.Magnitude <= 0.05 then
+            return
+        end
+        local hv = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z)
+        if hv.Magnitude >= 0.25 then
+            return
+        end
+    end
 
     -- Safe exclusions: Never interfere if character is actively chained, on a meat hook, or carried by killer
     local isHooked = (isCharacterHooked and isCharacterHooked(char))
@@ -13262,9 +13712,9 @@ local function performInstantUnfreeze()
             hum.Sit = false
         end
 
-        -- Calculate desired movement speed
+        -- Calculate desired movement speed (fast Team/Tag/Attr check; no per-frame GetDescendants)
         local targetBaseSpeed = 10
-        if isCharacterKiller(char) then
+        if (vdESPState and vdESPState.isActualKillerFast and vdESPState.isActualKillerFast()) then
             targetBaseSpeed = tonumber(char:GetAttribute("Speed")) or 14
         else
             local isSprinting = char:GetAttribute("Sprinting") == true
@@ -13298,13 +13748,7 @@ local function performInstantUnfreeze()
     end
 end
 
--- Connect to Stepped (pre-simulation) and Heartbeat (post-simulation)
-RunService.Stepped:Connect(function()
-    if scriptRunning then
-        pcall(performInstantUnfreeze)
-    end
-end)
-
+-- Connect once post-simulation on Heartbeat (GetAttributeChangedSignal handles zero-latency attr recovery)
 RunService.Heartbeat:Connect(function()
     if scriptRunning then
         pcall(performInstantUnfreeze)
@@ -13649,19 +14093,13 @@ local function findNearestAvailableHookCore(checkSabotaged)
         end
     end
 
-    -- 3. Fallback search by object name in workspace
+    -- 3 & 4. Combined workspace fallback (only when hooksFolder/tags empty, throttled on Lobby)
     if #candidates == 0 then
-        for _, obj in ipairs(workspace:GetDescendants()) do
+        local mapRoot = mapFolder or workspace
+        for _, obj in ipairs(mapRoot:GetDescendants()) do
             if obj:IsA("BasePart") and (obj.Name == "HookPoint" or (obj.Name:lower():find("hook") and obj.Name:lower():find("point"))) then
                 table.insert(candidates, obj)
-            end
-        end
-    end
-
-    -- 4. Additional fallback: Hook models HitBox/PrimaryPart
-    if #candidates == 0 then
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj:IsA("Model") and obj.Name:lower():find("hook") then
+            elseif obj:IsA("Model") and obj.Name:lower():find("hook") and not obj:FindFirstChildOfClass("Humanoid") then
                 local p = obj:FindFirstChild("HookPoint") or obj:FindFirstChild("HitBox") or obj.PrimaryPart
                 if p and p:IsA("BasePart") then
                     table.insert(candidates, p)
@@ -14183,11 +14621,17 @@ updateKillerAim = function()
                 and not isEXTargetOutOfPlay(target, myHrp)
                 and not isEXTargetTrulyKnocked(target)
             if not target or not target.Parent or (not targetLockedEX and not isSurvivorValidTarget(target)) then
+                local nowClock = tick()
+                if vdESPState and vdESPState.aimNullSearchUntil and nowClock < vdESPState.aimNullSearchUntil then
+                    return
+                end
                 local nearest, nDist = findNearestSurvivor(ignoreBots, autoCatchEXEnabled and EX_MAX_TARGET_DISTANCE or nil)
                 if nearest then
                     target = nearest
                     currentKillerTarget = nearest
+                    if vdESPState then vdESPState.aimNullSearchUntil = 0 end
                 else
+                    if vdESPState then vdESPState.aimNullSearchUntil = nowClock + 0.14 end
                     return
                 end
             end
@@ -14218,17 +14662,25 @@ updateKillerAim = function()
     end
 end
 
--- Standalone Killer Combat Loop (Runs when Auto Aim or Auto Hit is ON, even if Auto Catch is OFF!)
+-- Standalone Killer Combat Loop (Runs when Auto Aim or Auto Hit is ON; sleeps cleanly when idle or in Lobby)
 task.spawn(function()
     while scriptRunning do
-        pcall(function()
-            if not scriptRunning then return end
-            if (autoAimSurvivorEnabled or autoHitSurvivorEnabled) and not autoCatchEnabled and not autoCatchEXEnabled then
+        local isStandaloneActive = (autoAimSurvivorEnabled or autoHitSurvivorEnabled)
+            and not autoCatchEnabled
+            and not autoCatchEXEnabled
+            and not (vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded())
+
+        if not isStandaloneActive then
+            task.wait(0.25)
+        else
+            local hasTarget = false
+            pcall(function()
                 local myChar = player.Character
                 local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
                 if myHrp then
                     local targetSurvivor, dist = findNearestSurvivor()
                     if targetSurvivor then
+                        hasTarget = true
                         currentKillerTarget = targetSurvivor
 
                         -- Auto Hit trigger when within hit reach distance (slider: 6 - 20 studs, default 10)
@@ -14242,9 +14694,9 @@ task.spawn(function()
                         currentKillerTarget = nil
                     end
                 end
-            end
-        end)
-        task.wait(0.001)
+            end)
+            task.wait(hasTarget and 0.02 or 0.15)
+        end
     end
 end)
 
@@ -14426,9 +14878,16 @@ end
 -- ============================================================
 task.spawn(function()
     while scriptRunning do
-        pcall(function()
-            if not scriptRunning then return end
-            if autoHookSurvivorEnabled and not autoCatchEnabled and not autoCatchEXEnabled and not isHookActionActive then
+        local isAutoHookActiveNow = autoHookSurvivorEnabled
+            and not autoCatchEnabled
+            and not autoCatchEXEnabled
+            and not isHookActionActive
+            and not (vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded())
+
+        if not isAutoHookActiveNow then
+            task.wait(0.30)
+        else
+            pcall(function()
                 local myChar = player.Character
                 local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
                 if not myHrp then return end
@@ -14557,9 +15016,9 @@ task.spawn(function()
                         isHookActionActive = false
                     end
                 end
-            end
-        end)
-        task.wait(0.1)
+            end)
+            task.wait(0.10)
+        end
     end
 end)
 
@@ -14744,18 +15203,23 @@ V_KillerSection:Button({
     end
 })
 
--- Dynamic Auto-Refresher for Survivor Dropdown (Refreshes automatically every 1.5s during match)
+-- Dynamic Auto-Refresher for Survivor Dropdown (Refreshes automatically every 1.5s during match; sleeps in Lobby)
 task.spawn(function()
     while scriptRunning do
         pcall(function()
             if survivorDropdownRef then
-                local liveList = getAliveSurvivorList()
-                local newLabels = {}
-                for _, s in ipairs(liveList) do
-                    table.insert(newLabels, s.label)
-                end
-                if #newLabels == 0 then
-                    table.insert(newLabels, "No Survivors Found")
+                local newLabels
+                if vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then
+                    newLabels = { "No Survivors Found" }
+                else
+                    local liveList = getAliveSurvivorList()
+                    newLabels = {}
+                    for _, s in ipairs(liveList) do
+                        table.insert(newLabels, s.label)
+                    end
+                    if #newLabels == 0 then
+                        table.insert(newLabels, "No Survivors Found")
+                    end
                 end
 
                 local currentVals = survivorDropdownRef.Values or {}
@@ -15343,7 +15807,7 @@ local function runAutoCatchEXSession(thisSession)
                     exActiveTarget = nil
                     exHoldHookPart = nil
                     exHoldBodyChar = nil
-                    task.wait(0.0001)
+                    task.wait(0.05)
                     return
                 end
 
@@ -15907,12 +16371,12 @@ local function runAutoCatchEXSession(thisSession)
                     ex.lastNotificationPhase = "complete"
                     WindUI:Notify({ Title = "✅ All Survivors Secured", Content = "All survivors knocked down & hooked! Monitoring for revives...", Duration = 2.5 })
                 end
-                task.wait(0.01)
+                task.wait(0.08)
             end)
             if not ok then
-                task.wait(0.0001)
+                task.wait(0.03)
             end
-            task.wait(0.0001)
+            task.wait(0.01)
         end
 
         stopExHeartbeat()

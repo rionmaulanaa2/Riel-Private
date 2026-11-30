@@ -261,7 +261,30 @@ PlayerGui
 
 ---
 
-## 8. Mandatory Rules for Violence District Script Authoring
+## 8. Spectator, Match Finish & Lobby State Architecture (Verified from `game dump v2.lua`)
+
+### 8.1 Authoritative Game-State Signals
+- **Round State (`ReplicatedStorage`)**:
+  - `ReplicatedStorage:GetAttribute("RoundInProgress")` (`boolean`): `true` during active round / intro; `false` in Lobby / Intermission / post-match (`SurvivorCameraNet`, `KillerCamera`, `EndscreenHold`, `IntroVisibility`, `Spectatormechanic.updateatmosphere`).
+  - `ReplicatedStorage:GetAttribute("RankedState")` (`string`): `"Loading"`, `"Intro"`, `"Live"`, `"Cancelled"`, `"Completed"`.
+  - `ReplicatedStorage.MatchResults`: stores per-player round entries keyed by `tostring(UserId)` (with `IsKiller` attribute); bot stand-ins carry `ReplacesUserId` or `RoundBot` + `BotId`.
+- **Player Team (`game:GetService("Teams")`)**:
+  - `Teams.Spectator`: Lobby & Spectator players (`verifyscripts` and `Spectatormechanic.updateatmosphere` enforce `Team = Teams.Spectator` in Lobby).
+  - `Teams.Survivors`: Active Survivors.
+  - `Teams.Killer`: Active Killer.
+- **LocalPlayer Attributes**:
+  - `spectate` (`boolean`) & `spectatingplayer` (`UserId | nil`): Set when spectating via `SpectateController` / `RankedSpectate` (and cleared on stop/return).
+  - `isspectating` (`boolean`) & `killerend` (`boolean`): Set to `true` during `EndscreenClient` / `RankedEndscreenClient` cutscenes and explicitly cleared back to `false` by `EndscreenClient`, `AwardLog`, and `Remotes.Game.verifyscripts`.
+  - `IsDead` (`boolean`), `HasEscaped` (`boolean`), `RankedFinishOrder` (`number | nil`): Set when Survivor is eliminated/escaped (`SurvivorCameraNet` `"out"` state).
+  - Note: `EndscreenResultsReady` / `RankedResultsReady` are notification triggers (consume via `GetAttributeChangedSignal` rather than assuming reset between matches).
+- **Character & GUI Signals**:
+  - `Character:GetAttribute("RoundScriptsActive")`: `true` once intro ends and round scripts are enabled (`false`/nil during `"intro"`).
+  - `Remotes.Game.PlayEndscreen`, `Remotes.Game.showresults`, `Remotes.Game.verifyscripts`, `Remotes.Round`: Client events marking endscreen start, results presentation, Lobby script verification/return, and round end (`false`).
+  - `PlayerGui.Results` and `PlayerGui.EndScreen` (`Enabled == true`): Active endscreen/post-match GUIs (`EndscreenClient` / `AwardLog`).
+
+---
+
+## 9. Mandatory Rules for Violence District Script Authoring
 
 1. **Never Read Full Dump Files in Runtime Turns**: Always consult this reference manual first.
 2. **Synchronize Production Files**: Any modification to `violence_district.lua` must immediately be synchronized to `v1` and `v1.lua` (`node scripts/sync_vd.js`), verified via `node scripts/validate.js`, and pushed to GitHub (`git push origin main`).
