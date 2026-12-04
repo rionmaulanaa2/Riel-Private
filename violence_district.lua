@@ -144,10 +144,15 @@ local vdESPState = {
     skillcheckLastScanTick = 0,
     isActualKillerFast = nil,
     isLocalLobbyOrEnded = nil,
+    isMatchLoadingOrIntro = nil,
     bindMatchEndSignals = nil,
     roleCacheVal = nil,
     roleCacheExp = 0,
-    genEspFallbackTick = 0
+    genEspFallbackTick = 0,
+    hookEspFallbackTick = 0,
+    _loadingCacheVal = false,
+    _loadingCacheExp = 0,
+    survivorEXApplyToken = 0
 }
 
 do
@@ -506,6 +511,93 @@ vdESPState.isLocalLobbyOrEnded = function()
     return false
 end
 
+-- Returns true while the client is streaming/loading the map or playing the intro cutscene
+-- (before Camera resetter / RoundScriptsActive == true unlocks gameplay controls).
+vdESPState.isMatchLoadingOrIntro = function()
+    local nowClock = tick()
+    if vdESPState and vdESPState._loadingCacheExp and nowClock < vdESPState._loadingCacheExp then
+        return vdESPState._loadingCacheVal == true
+    end
+    local function finishLoading(val)
+        if vdESPState then
+            vdESPState._loadingCacheVal = val
+            vdESPState._loadingCacheExp = nowClock + 0.15
+        end
+        return val
+    end
+
+    local myChar = player.Character
+    if not myChar or not myChar.Parent or not myChar:FindFirstChild("HumanoidRootPart") then
+        return finishLoading(true)
+    end
+
+    if ReplicatedStorage then
+        if ReplicatedStorage:GetAttribute("RankedCoverVisible") == true then
+            return finishLoading(true)
+        end
+        if ReplicatedStorage:GetAttribute("RankedMode") == true or ReplicatedStorage:GetAttribute("RankedArrivalPending") == true then
+            local rState = ReplicatedStorage:GetAttribute("RankedState")
+            if rState == "Loading" or rState == "Intro" then
+                return finishLoading(true)
+            end
+        end
+    end
+
+    local roundScriptsActive = myChar:GetAttribute("RoundScriptsActive")
+    if roundScriptsActive == true or myChar:GetAttribute("RankedIntroComplete") == true then
+        return finishLoading(false)
+    end
+    if roundScriptsActive == false then
+        return finishLoading(true)
+    end
+
+    -- Check StarterGui.Darkness.Frame loading screen & animation state
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg then
+        local darknessGui = pg:FindFirstChild("Darkness")
+        if darknessGui and darknessGui:IsA("ScreenGui") and darknessGui.Enabled then
+            local df = darknessGui:FindFirstChild("Frame")
+            if df and df:IsA("GuiObject") and df.Visible and (df.BackgroundTransparency or 1) < 0.75 then
+                return finishLoading(true)
+            end
+            local loadingFolder = df and df:FindFirstChild("Loading")
+            if loadingFolder then
+                for _, ch in ipairs(loadingFolder:GetChildren()) do
+                    if ch:IsA("GuiObject") and ch.Visible then
+                        return finishLoading(true)
+                    end
+                end
+            end
+        end
+    end
+
+    local isInteracting = myChar:GetAttribute("isRepairing") == true
+        or myChar:GetAttribute("isHealing") == true
+        or myChar:GetAttribute("isAttacking") == true
+        or myChar:GetAttribute("isLunging") == true
+    if isInteracting then
+        return finishLoading(false)
+    end
+
+    if ReplicatedStorage and ReplicatedStorage:GetAttribute("RoundInProgress") == true then
+        local hasMap = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
+        local hasGens = CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0
+        local cam = workspace.CurrentCamera
+        if not hasMap or not hasGens then
+            return finishLoading(true)
+        end
+        if cam and cam.CameraType == Enum.CameraType.Scriptable then
+            return finishLoading(true)
+        end
+        local elapsedInRound = (vdESPState.matchStartTime or 0) > 0 and (nowClock - vdESPState.matchStartTime) or 0
+        if elapsedInRound < 12.0 and not isLocalInActiveRoundUIOrTag(myChar) then
+            return finishLoading(true)
+        end
+    end
+
+    return finishLoading(false)
+end
+
 vdESPState.countLivingMatchSurvivors = function()
     local living = 0
     local counted = {}
@@ -706,16 +798,44 @@ vdESPState.applyRoleSurvivorEX = function(role)
         if not (vdESPState.fleeKnockEXToggle and vdESPState.autoFleeToggle and vdESPState.rescueEXToggle and vdESPState.autoLeverEXToggle and vdESPState.ghostRepairEXToggle) then
             return false
         end
-        vdESPState.setToggleSafe(vdESPState.fleeKnockEXToggle, true)
-        vdESPState.setToggleSafe(vdESPState.autoFleeToggle, true)
-        vdESPState.setToggleSafe(vdESPState.rescueEXToggle, true)
-        vdESPState.setToggleSafe(vdESPState.autoLeverEXToggle, true)
-        if vdESPState.autoExitEXToggle then
-            vdESPState.setToggleSafe(vdESPState.autoExitEXToggle, true)
-        end
-        vdESPState.setToggleSafe(vdESPState.ghostRepairEXToggle, true)
+        vdESPState.survivorEXApplyToken = (vdESPState.survivorEXApplyToken or 0) + 1
+        local applyToken = vdESPState.survivorEXApplyToken
+        task.spawn(function()
+            local orderedToggles = {
+                vdESPState.fleeKnockEXToggle,
+                vdESPState.autoFleeToggle,
+                vdESPState.rescueEXToggle,
+                vdESPState.autoLeverEXToggle,
+                vdESPState.autoExitEXToggle,
+                vdESPState.ghostRepairEXToggle
+            }
+            for _, tgl in ipairs(orderedToggles) do
+                if not scriptRunning
+                    or vdESPState.survivorEXApplyToken ~= applyToken
+                    or not vdESPState.autoSurvivorEXEnabled
+                    or (vdESPState.hasGlobalMatchEnded and vdESPState.hasGlobalMatchEnded())
+                    or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()) then
+                    if vdESPState.lastAppliedEXRole == "Survivor" then
+                        vdESPState.lastAppliedEXRole = nil
+                    end
+                    return
+                end
+                local curRole = vdESPState.detectRole and vdESPState.detectRole()
+                if curRole ~= "Survivor" then
+                    if vdESPState.lastAppliedEXRole == "Survivor" then
+                        vdESPState.lastAppliedEXRole = nil
+                    end
+                    return
+                end
+                if tgl then
+                    vdESPState.setToggleSafe(tgl, true)
+                end
+                task.wait(0.04)
+            end
+        end)
         return true
     else
+        vdESPState.survivorEXApplyToken = (vdESPState.survivorEXApplyToken or 0) + 1
         vdESPState.setToggleSafe(vdESPState.ghostRepairEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoLeverEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoExitEXToggle, false)
@@ -856,6 +976,7 @@ vdESPState.bindMatchEndSignals = function()
     pcall(function()
         ReplicatedStorage:GetAttributeChangedSignal("RoundInProgress"):Connect(function()
             vdESPState.roleCacheExp = 0
+            vdESPState._loadingCacheExp = 0
             local inProg = ReplicatedStorage:GetAttribute("RoundInProgress")
             if inProg == true then
                 vdESPState.matchEndEventUntil = 0
@@ -870,6 +991,7 @@ vdESPState.bindMatchEndSignals = function()
 
         ReplicatedStorage:GetAttributeChangedSignal("RankedState"):Connect(function()
             vdESPState.roleCacheExp = 0
+            vdESPState._loadingCacheExp = 0
             if ReplicatedStorage:GetAttribute("RankedMode") == true then
                 local rState = ReplicatedStorage:GetAttribute("RankedState")
                 if rState == "Cancelled" or rState == "Completed" then
@@ -880,11 +1002,16 @@ vdESPState.bindMatchEndSignals = function()
                 end
             end
         end)
+
+        ReplicatedStorage:GetAttributeChangedSignal("RankedCoverVisible"):Connect(function()
+            vdESPState._loadingCacheExp = 0
+        end)
     end)
 
     pcall(function()
         player:GetPropertyChangedSignal("Team"):Connect(function()
             vdESPState.roleCacheExp = 0
+            vdESPState._loadingCacheExp = 0
             local t = player.Team
             if t then
                 local low = t.Name:lower()
@@ -1012,52 +1139,58 @@ task.spawn(function()
                         vdESPState.matchStartTime = tick()
                         vdESPState.killerSawLivingSurvivor = false
                         vdESPState.killerNoSurvivorsSince = 0
+                        vdESPState._loadingCacheExp = 0
                     end
 
-                    if vdESPState.autoRoleESPEnabled and matchRole ~= vdESPState.lastAppliedRole then
-                        if vdESPState.applyRoleESPs(matchRole) then
-                            vdESPState.lastAppliedRole = matchRole
+                    local loadingOrIntro = vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()
+                    if not loadingOrIntro then
+                        if vdESPState.autoRoleESPEnabled and matchRole ~= vdESPState.lastAppliedRole then
+                            if vdESPState.applyRoleESPs(matchRole) then
+                                vdESPState.lastAppliedRole = matchRole
+                            end
+                        end
+
+                        if matchRole == "Survivor" then
+                            if vdESPState.autoSurvivorEXEnabled and vdESPState.lastAppliedEXRole ~= "Survivor" then
+                                if vdESPState.applyRoleSurvivorEX("Survivor") then
+                                    vdESPState.lastAppliedEXRole = "Survivor"
+                                end
+                            end
+                            if vdESPState.lastAppliedKillerRole ~= "Survivor" then
+                                if vdESPState.applyRoleKillerEX("Survivor") then
+                                    vdESPState.lastAppliedKillerRole = "Survivor"
+                                end
+                            end
+                        elseif matchRole == "Killer" then
+                            if vdESPState.lastAppliedEXRole ~= "Killer"
+                                or vdESPState.autoExitEXEnabled
+                                or vdESPState.autoLeverEXEnabled
+                                or ghostRepairEXEnabled
+                                or vdESPState.autoFleeEnabled
+                                or vdESPState.fleeKnockEXEnabled
+                                or vdESPState.rescueEXEnabled then
+                                if vdESPState.applyRoleSurvivorEX("Killer") then
+                                    vdESPState.lastAppliedEXRole = "Killer"
+                                end
+                                vdESPState.autoLeverEXEnabled = false
+                                vdESPState.autoExitEXEnabled = false
+                                vdESPState.autoLeverEXHoldPos = nil
+                                vdESPState.autoLeverEXWantsPriority = false
+                                vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
+                                ghostRepairEXEnabled = false
+                                vdESPState.autoFleeEnabled = false
+                                vdESPState.fleeKnockEXEnabled = false
+                                vdESPState.rescueEXEnabled = false
+                            end
+                            if vdESPState.autoKillerEXEnabled and vdESPState.lastAppliedKillerRole ~= "Killer" and (tick() - (vdESPState.matchStartTime or 0)) >= 0.35 then
+                                if vdESPState.applyRoleKillerEX("Killer") then
+                                    vdESPState.lastAppliedKillerRole = "Killer"
+                                end
+                            end
                         end
                     end
 
-                    if matchRole == "Survivor" then
-                        if vdESPState.autoSurvivorEXEnabled and vdESPState.lastAppliedEXRole ~= "Survivor" then
-                            if vdESPState.applyRoleSurvivorEX("Survivor") then
-                                vdESPState.lastAppliedEXRole = "Survivor"
-                            end
-                        end
-                        if vdESPState.lastAppliedKillerRole ~= "Survivor" then
-                            if vdESPState.applyRoleKillerEX("Survivor") then
-                                vdESPState.lastAppliedKillerRole = "Survivor"
-                            end
-                        end
-                    elseif matchRole == "Killer" then
-                        if vdESPState.lastAppliedEXRole ~= "Killer"
-                            or vdESPState.autoExitEXEnabled
-                            or vdESPState.autoLeverEXEnabled
-                            or ghostRepairEXEnabled
-                            or vdESPState.autoFleeEnabled
-                            or vdESPState.fleeKnockEXEnabled
-                            or vdESPState.rescueEXEnabled then
-                            if vdESPState.applyRoleSurvivorEX("Killer") then
-                                vdESPState.lastAppliedEXRole = "Killer"
-                            end
-                            vdESPState.autoLeverEXEnabled = false
-                            vdESPState.autoExitEXEnabled = false
-                            vdESPState.autoLeverEXHoldPos = nil
-                            vdESPState.autoLeverEXWantsPriority = false
-                            vdESPState.autoLeverEXSession = (vdESPState.autoLeverEXSession or 0) + 1
-                            ghostRepairEXEnabled = false
-                            vdESPState.autoFleeEnabled = false
-                            vdESPState.fleeKnockEXEnabled = false
-                            vdESPState.rescueEXEnabled = false
-                        end
-                        if vdESPState.autoKillerEXEnabled and vdESPState.lastAppliedKillerRole ~= "Killer" and (tick() - (vdESPState.matchStartTime or 0)) >= 0.35 then
-                            if vdESPState.applyRoleKillerEX("Killer") then
-                                vdESPState.lastAppliedKillerRole = "Killer"
-                            end
-                        end
-
+                    if matchRole == "Killer" then
                         -- Detect Killer match finish when all living survivors are gone (dead/sacrificed/escaped)
                         local livingCount = vdESPState.countLivingMatchSurvivors()
                         if livingCount > 0 then
@@ -1992,6 +2125,10 @@ local function onMatchOrCharacterReset()
         vdESPState.roleCacheVal = nil
         vdESPState.roleCacheExp = 0
         vdESPState.genEspFallbackTick = 0
+        vdESPState.hookEspFallbackTick = 0
+        vdESPState._loadingCacheVal = false
+        vdESPState._loadingCacheExp = 0
+        vdESPState.survivorEXApplyToken = (vdESPState.survivorEXApplyToken or 0) + 1
     end
     lastCapturedRepairRequestId = nil
     lastCapturedGenModel = nil
@@ -2754,7 +2891,8 @@ vdESPState.killerToggle = V_ESPSection:Toggle({
 task.spawn(function()
     local wasCleaned = true
     while scriptRunning do
-        if killerESPEnabled and not (vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) then
+        local killerEspBlocked = vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()))
+        if killerESPEnabled and not killerEspBlocked then
             local ok = pcall(function()
                 local myChar = player.Character
                 local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
@@ -2906,7 +3044,7 @@ vdESPState.genToggle = V_ESPSection:Toggle({
         task.spawn(function()
             while genESPEnabled do
                 cleanGenESP()
-                if vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then
+                if vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro())) then
                     task.wait(0.8)
                 else
                     local myChar = player.Character
@@ -3066,7 +3204,7 @@ vdESPState.survivorToggle = V_ESPSection:Toggle({
 task.spawn(function()
     local lobbyCleaned = false
     while scriptRunning do
-        local inLobby = vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()
+        local inLobby = vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()))
         if inLobby then
             if not lobbyCleaned then
                 cleanSurvivorESP(false)
@@ -3362,14 +3500,20 @@ do
         end
 
         if #results == 0 then
-            for _, obj in ipairs(workspace:GetDescendants()) do
-                if obj:IsA("BasePart") and (obj.Name == "HookPoint" or (obj.Name:lower():find("hook") and obj.Name:lower():find("point"))) then
-                    registerHook(obj)
-                elseif obj:IsA("Model") and obj.Name:lower():find("hook") and not obj:FindFirstChildOfClass("Humanoid") then
-                    local p = obj:FindFirstChild("HookPoint") or obj:FindFirstChild("HitBox") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
-                    if p then registerHook(p) end
+            local nowHookTick = tick()
+            if (nowHookTick - (vdESPState.hookEspFallbackTick or 0)) >= 5.0 then
+                vdESPState.hookEspFallbackTick = nowHookTick
+                for _, obj in ipairs(workspace:GetDescendants()) do
+                    if obj:IsA("BasePart") and (obj.Name == "HookPoint" or (obj.Name:lower():find("hook") and obj.Name:lower():find("point"))) then
+                        registerHook(obj)
+                    elseif obj:IsA("Model") and obj.Name:lower():find("hook") and not obj:FindFirstChildOfClass("Humanoid") then
+                        local p = obj:FindFirstChild("HookPoint") or obj:FindFirstChild("HitBox") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+                        if p then registerHook(p) end
+                    end
                 end
             end
+        else
+            vdESPState.hookEspFallbackTick = 0
         end
 
         return results
@@ -3434,7 +3578,7 @@ do
                 while vdESPState.hookESPEnabled and scriptRunning do
                     pcall(function()
                         cleanHookESP(false)
-                        if vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then
+                        if (vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()) then
                             return
                         end
                         local myChar = player.Character
@@ -6423,7 +6567,8 @@ stopGhostRepairEX = function()
         local myChar = player.Character
         local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
         local isKillerNow = (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller()) or autoCatchEnabled or autoCatchEXEnabled
-        if not isKillerNow and ghostAutoReturn and ghostEXOriginalCFrame and myHrp then
+        local inLobbyOrLoading = vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()))
+        if not isKillerNow and not inLobbyOrLoading and ghostAutoReturn and ghostEXOriginalCFrame and myHrp then
             if vdESPState.microTransitTo then
                 vdESPState.microTransitTo(myChar, myHrp, ghostEXOriginalCFrame.Position, nil, false)
             end
@@ -6497,6 +6642,7 @@ local function startGhostRepairEXThread()
 
     local function enforceEXUndergroundPos(maxDistTolerance)
         if ghostEXTransiting or vdESPState.ghostEXPaused then return false end
+        if vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro() then return false end
         local c = player.Character
         local hrp = c and c:FindFirstChild("HumanoidRootPart")
         local hum = c and c:FindFirstChildOfClass("Humanoid")
@@ -6644,6 +6790,16 @@ local function startGhostRepairEXThread()
 
         while checkEXActive() do
             local iterOk = pcall(function()
+                if (vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()) then
+                    ghostEXTransiting = false
+                    ghostEXHoldPos = nil
+                    currentGhostEXPoint = nil
+                    currentGhostEXModel = nil
+                    currentGenSlots = nil
+                    clearGhostEXGenMarker()
+                    task.wait(0.35)
+                    return
+                end
                 local myChar = player.Character
                 if not myChar or not myChar:IsDescendantOf(workspace) then
                     ghostEXTransiting = true
@@ -8487,11 +8643,12 @@ pcall(function()
                         return
                     end
 
-                    -- Hard Killer / Lobby Lockout: Killer NEVER goes to gates or exits from gates
+                    -- Hard Killer / Lobby / Loading Lockout: Killer NEVER goes to gates, and wait cleanly during map load
                     local isKillerSelf = (vdESPState.isActualKiller and vdESPState.isActualKiller())
                         or (vdESPState.isAnyKillerFeatureActive and vdESPState.isAnyKillerFeatureActive())
                     local curRole = vdESPState.detectRole and vdESPState.detectRole()
-                    if isKillerSelf or curRole ~= "Survivor" then
+                    local isLoadingIntro = vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()
+                    if isKillerSelf or curRole ~= "Survivor" or isLoadingIntro then
                         vdESPState.autoLeverEXWantsPriority = false
                         autoLeverHoldPos = nil
                         vdESPState.autoLeverEXHoldPos = nil
@@ -9676,6 +9833,7 @@ pcall(function()
 
     local function enforceFleeUndergroundPos(tol)
         if not vdESPState.autoFleeEnabled or fleeTransiting or fleePaused then return false end
+        if vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro() then return false end
         local holdPos = vdESPState.autoFleeHoldPos
         if not holdPos then return false end
         local myChar = player.Character
@@ -10337,15 +10495,23 @@ pcall(function()
             pcall(function() enforceFleeUndergroundPos(0.25) end)
         end)
 
-        -- Zero-latency per-frame danger detector: cancels repair & drops/evades immediately without tripping 60s server lockout
+        -- Zero-latency per-frame danger detector (sleeps during Lobby/Map-Loading & throttles idle scans)
+        local lastDangerScanAt = 0
         fleeHeartbeatConn = RunService.Heartbeat:Connect(function()
             if not isFleeValid() then
                 if fleeHeartbeatConn then pcall(function() fleeHeartbeatConn:Disconnect() end) fleeHeartbeatConn = nil end
                 return
             end
+            if (vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded())
+                or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()) then
+                return
+            end
             pcall(function()
                 enforceFleeUndergroundPos(0.25)
                 if fleePaused or fleeTransiting or vdESPState.autoFleeBlocking then return end
+                local nowHb = tick()
+                if (nowHb - lastDangerScanAt) < 0.04 then return end
+                lastDangerScanAt = nowHb
                 if isPlayerKiller and isPlayerKiller() then return end
                 local myChar = player.Character
                 local hum = myChar and myChar:FindFirstChildOfClass("Humanoid")
@@ -10408,6 +10574,7 @@ pcall(function()
                     end
 
                     if (isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player))
+                        or (vdESPState and vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro())
                         or (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller())
                         or autoCatchEnabled or autoCatchEXEnabled
                         or isCharacterHooked(myChar)
@@ -10418,7 +10585,7 @@ pcall(function()
                         fleePendingGlide = false
                         fleeGroundY = nil
                         fleeFailCount = 0
-                        task.wait(0.15)
+                        task.wait(0.25)
                         return
                     end
 
@@ -10966,7 +11133,8 @@ pcall(function()
                         return
                     end
 
-                    if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player) then
+                    if (isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player))
+                        or (vdESPState and vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()) then
                         vdESPState.fleeKnockEXBlocking = false
                         releaseFleeKnockUnderground(false)
                         wasSelfHealing = false
@@ -12008,6 +12176,7 @@ pcall(function()
                     end
 
                     if (isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player))
+                        or (vdESPState and vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro())
                         or (vdESPState and vdESPState.isActualKiller and vdESPState.isActualKiller())
                         or autoCatchEnabled or autoCatchEXEnabled
                         or isCharacterHooked(myChar)
@@ -12021,7 +12190,7 @@ pcall(function()
                         rescueEXAnchorPart = nil
                         myChar:SetAttribute("isUnhooking", false)
                         rescueFailCount = 0
-                        task.wait(0.15)
+                        task.wait(0.25)
                         return
                     end
 
@@ -13635,7 +13804,7 @@ task.spawn(function()
             or serverNoStunEnabled
             or antiCarryEnabled
             or antiImmobileEnabled
-        if not anyEnabled or (vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) then
+        if not anyEnabled or (vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()))) then
             task.wait(0.60)
         else
             pcall(function()
@@ -13710,7 +13879,7 @@ local lastServerUnfreezeTick = 0
 
 local function performInstantUnfreeze()
     if not scriptRunning then return end
-    if vdESPState and vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded() then return end
+    if vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro())) then return end
     local char = player.Character
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
@@ -13855,6 +14024,20 @@ end)
 -- Dynamic Attribute Listeners for Zero-Latency Trigger
 local function bindCharacterUnfreezeListeners(char)
     if not char then return end
+    if vdESPState then
+        vdESPState._loadingCacheExp = 0
+        vdESPState.roleCacheExp = 0
+    end
+    for _, readyAttr in ipairs({ "RoundScriptsActive", "RankedIntroComplete" }) do
+        pcall(function()
+            char:GetAttributeChangedSignal(readyAttr):Connect(function()
+                if vdESPState then
+                    vdESPState._loadingCacheExp = 0
+                    vdESPState.roleCacheExp = 0
+                end
+            end)
+        end)
+    end
     local unfreezeAttrs = { "Rooted", "Immobile", "MovementLocked", "Trapped", "AC_ServerAnchor", "cantupdatespeed" }
     for _, attrName in ipairs(unfreezeAttrs) do
         pcall(function()
@@ -15908,9 +16091,9 @@ local function runAutoCatchEXSession(thisSession)
                     return
                 end
 
-                -- Never operate in Lobby / Post-match end screen (role monitor will also switch Auto Catch EX off)
+                -- Never operate in Lobby, Post-match end screen, or Map Loading / Intro
                 if isEntityInLobbyOrSpectating(myChar, player)
-                    or (vdESPState and vdESPState.hasGlobalMatchEnded and vdESPState.hasGlobalMatchEnded()) then
+                    or (vdESPState and ((vdESPState.hasGlobalMatchEnded and vdESPState.hasGlobalMatchEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro()))) then
                     exActiveTarget = nil
                     exHoldHookPart = nil
                     exHoldBodyChar = nil

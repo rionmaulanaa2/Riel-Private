@@ -10785,8 +10785,11 @@ contentH = math.max(contentH, childrenH)
 return math.ceil(headerH + contentH + 24)
 end
 
+local isRefreshingSectionLayout = false
 function an.RefreshLayout(av)
+if isRefreshingSectionLayout then return end
 if an.Expandable and an.Opened then
+isRefreshingSectionLayout = true
 local uiScale = (type(am.UIScale)=="number" and am.UIScale>0) and am.UIScale or 1
 local headerH = math.max(an.HeaderSize or 48, (at.Outline.Top.AbsoluteSize.Y/uiScale))
 at.Outline.Content.Visible=true
@@ -10794,8 +10797,11 @@ at.Outline.Content.Position=UDim2.new(0,0,0,headerH+10)
 at.AutomaticSize="None"
 at.Outline.ClipsDescendants = false
 local targetH = calculateSectionTargetHeight()
+if math.abs(at.Size.Y.Offset - targetH) >= 1 or at.Size.Y.Scale ~= 0 then
 at.Size=UDim2.new(at.Size.X.Scale,at.Size.X.Offset,0,targetH)
+end
 ap.ImageLabel.Rotation=180
+isRefreshingSectionLayout = false
 end
 end
 
