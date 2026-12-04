@@ -1,10 +1,10 @@
 -- ============================================================
 -- RIEL PRIVATE: OFFICIALLY RESTORED WINDUI ARCHITECTURE (MONTH 10)
--- Version: 1.43
+-- Version: 1.44
 -- 100% Pure Lua 5.1 & Delta Executor Android Compatibility
 -- ============================================================
 
-local RIEL_VERSION = "1.43"
+local RIEL_VERSION = "1.44"
 
 print("==================================================")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Initializing Script on Delta Executor...")
@@ -1946,6 +1946,8 @@ local vdESPState = {
     hookEspFallbackTick = 0,
     _loadingCacheVal = false,
     _loadingCacheExp = 0,
+    _endedCacheVal = false,
+    _endedCacheExp = 0,
     survivorEXApplyToken = 0
 }
 
@@ -2202,11 +2204,23 @@ local function isLocalInActiveRoundUIOrTag(myChar)
 end
 
 vdESPState.hasGlobalMatchEnded = function()
+    local nowEndedClock = tick()
+    if vdESPState and vdESPState._endedCacheExp and nowEndedClock < vdESPState._endedCacheExp then
+        return vdESPState._endedCacheVal == true
+    end
+    local function finishEnded(val)
+        if vdESPState then
+            vdESPState._endedCacheVal = val
+            vdESPState._endedCacheExp = nowEndedClock + 0.20
+        end
+        return val
+    end
+
     if player:GetAttribute("isspectating") == true
         or player:GetAttribute("killerend") == true
         or player:GetAttribute("spectate") == true
         or isTruthyGameAttr(player, "spectatingplayer") then
-        return true
+        return finishEnded(true)
     end
 
     local myChar = player.Character
@@ -2215,7 +2229,7 @@ vdESPState.hasGlobalMatchEnded = function()
     local deadOrEscapedSelf = (player:GetAttribute("IsDead") == true or player:GetAttribute("HasEscaped") == true or isTruthyGameAttr(player, "RankedFinishOrder"))
         or (myChar and (myChar:GetAttribute("IsDead") == true or myChar:GetAttribute("HasEscaped") == true or isTruthyGameAttr(myChar, "RankedFinishOrder")))
     if deadOrEscapedSelf then
-        return true
+        return finishEnded(true)
     end
 
     local activelyPlayingMatch = (onMatchTeam or isLocalInActiveRoundUIOrTag(myChar)) and not deadOrEscapedSelf
@@ -2226,18 +2240,18 @@ vdESPState.hasGlobalMatchEnded = function()
             and activelyPlayingMatch then
             vdESPState.matchEndEventUntil = 0
         else
-            return true
+            return finishEnded(true)
         end
     end
 
     if ReplicatedStorage then
         if ReplicatedStorage:GetAttribute("RoundInProgress") == false and not activelyPlayingMatch then
-            return true
+            return finishEnded(true)
         end
         if ReplicatedStorage:GetAttribute("RankedMode") == true then
             local rState = ReplicatedStorage:GetAttribute("RankedState")
             if rState == "Cancelled" or rState == "Completed" then
-                return true
+                return finishEnded(true)
             end
         end
     end
@@ -2246,7 +2260,7 @@ vdESPState.hasGlobalMatchEnded = function()
         if root then
             for _, attr in ipairs({ "GameOver", "MatchOver", "MatchEnded", "RoundEnded", "GameEnded", "RoundOver" }) do
                 if root:GetAttribute(attr) == true then
-                    return true
+                    return finishEnded(true)
                 end
             end
             for _, stAttr in ipairs({ "State", "GameState", "RoundState", "MatchState" }) do
@@ -2254,7 +2268,7 @@ vdESPState.hasGlobalMatchEnded = function()
                 if type(val) == "string" then
                     local low = val:lower()
                     if low == "ended" or low == "gameover" or low == "results" or low == "postgame" or low == "intermission" then
-                        return true
+                        return finishEnded(true)
                     end
                 end
             end
@@ -2272,7 +2286,7 @@ vdESPState.hasGlobalMatchEnded = function()
                         -- Only treat Results as open when its actual match-end Frame or FrameRanked panel is Visible.
                         local resFrame = gui:FindFirstChild("Frame") or gui:FindFirstChild("FrameRanked")
                         if resFrame and resFrame:IsA("GuiObject") and resFrame.Visible and resFrame.AbsoluteSize.X > 30 and resFrame.AbsoluteSize.Y > 30 then
-                            return true
+                            return finishEnded(true)
                         end
                     elseif gLow == "endscreen"
                         or gLow:find("matchresult") or gLow:find("endscreen") or gLow:find("postgame") or gLow:find("gameover")
@@ -2281,7 +2295,7 @@ vdESPState.hasGlobalMatchEnded = function()
                         if not activelyPlayingMatch then
                             for _, child in ipairs(gui:GetChildren()) do
                                 if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.X > 30 and child.AbsoluteSize.Y > 30 then
-                                    return true
+                                    return finishEnded(true)
                                 end
                             end
                         end
@@ -2290,7 +2304,7 @@ vdESPState.hasGlobalMatchEnded = function()
             end
         end
     end
-    return false
+    return finishEnded(false)
 end
 
 vdESPState.isLocalLobbyOrEnded = function()
@@ -2345,22 +2359,14 @@ vdESPState.isMatchLoadingOrIntro = function()
         return finishLoading(true)
     end
 
-    -- Check StarterGui.Darkness.Frame loading screen & animation state
+    -- Check StarterGui.Darkness.Frame loading screen (only when cover Frame is actually opaque, since Loading children keep Visible=true after fade)
     local pg = player:FindFirstChild("PlayerGui")
     if pg then
         local darknessGui = pg:FindFirstChild("Darkness")
         if darknessGui and darknessGui:IsA("ScreenGui") and darknessGui.Enabled then
             local df = darknessGui:FindFirstChild("Frame")
-            if df and df:IsA("GuiObject") and df.Visible and (df.BackgroundTransparency or 1) < 0.75 then
+            if df and df:IsA("GuiObject") and df.Visible and (df.BackgroundTransparency or 1) < 0.5 then
                 return finishLoading(true)
-            end
-            local loadingFolder = df and df:FindFirstChild("Loading")
-            if loadingFolder then
-                for _, ch in ipairs(loadingFolder:GetChildren()) do
-                    if ch:IsA("GuiObject") and ch.Visible then
-                        return finishLoading(true)
-                    end
-                end
             end
         end
     end
@@ -2384,7 +2390,7 @@ vdESPState.isMatchLoadingOrIntro = function()
             return finishLoading(true)
         end
         local elapsedInRound = (vdESPState.matchStartTime or 0) > 0 and (nowClock - vdESPState.matchStartTime) or 0
-        if elapsedInRound < 12.0 and not isLocalInActiveRoundUIOrTag(myChar) then
+        if elapsedInRound < 1.0 and not isLocalInActiveRoundUIOrTag(myChar) then
             return finishLoading(true)
         end
     end
@@ -2771,6 +2777,7 @@ vdESPState.bindMatchEndSignals = function()
         ReplicatedStorage:GetAttributeChangedSignal("RoundInProgress"):Connect(function()
             vdESPState.roleCacheExp = 0
             vdESPState._loadingCacheExp = 0
+            vdESPState._endedCacheExp = 0
             local inProg = ReplicatedStorage:GetAttribute("RoundInProgress")
             if inProg == true then
                 vdESPState.matchEndEventUntil = 0
@@ -2786,6 +2793,7 @@ vdESPState.bindMatchEndSignals = function()
         ReplicatedStorage:GetAttributeChangedSignal("RankedState"):Connect(function()
             vdESPState.roleCacheExp = 0
             vdESPState._loadingCacheExp = 0
+            vdESPState._endedCacheExp = 0
             if ReplicatedStorage:GetAttribute("RankedMode") == true then
                 local rState = ReplicatedStorage:GetAttribute("RankedState")
                 if rState == "Cancelled" or rState == "Completed" then
@@ -2806,6 +2814,7 @@ vdESPState.bindMatchEndSignals = function()
         player:GetPropertyChangedSignal("Team"):Connect(function()
             vdESPState.roleCacheExp = 0
             vdESPState._loadingCacheExp = 0
+            vdESPState._endedCacheExp = 0
             local t = player.Team
             if t then
                 local low = t.Name:lower()
@@ -3856,23 +3865,10 @@ end
 vdESPState.unlockCameraAndMovement = unlockCameraAndMovement
 
 local function cleanAllESPs()
-    if cleanKillerESP then pcall(cleanKillerESP) end
-    if cleanSurvivorESP then pcall(cleanSurvivorESP) end
+    if cleanKillerESP then pcall(cleanKillerESP, false) end
+    if cleanSurvivorESP then pcall(cleanSurvivorESP, false) end
     if cleanGenESP then pcall(cleanGenESP) end
-    if vdESPState and vdESPState.cleanHookESP then pcall(vdESPState.cleanHookESP) end
-
-    pcall(function()
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj.Name == "KillerESPHighlight" or obj.Name == "KillerESPBillboard"
-                or obj.Name == "SurvivorESPHighlight" or obj.Name == "SurvivorESPBillboard"
-                or obj.Name == "GenESPHighlight" or obj.Name == "GenESPBillboard"
-                or obj.Name == "HookESPHighlight" or obj.Name == "HookESPBillboard"
-                or obj.Name == "GhostEXGenHighlight"
-                or obj.Name == "AutoLeverEXHighlight" then
-                obj:Destroy()
-            end
-        end
-    end)
+    if vdESPState and vdESPState.cleanHookESP then pcall(vdESPState.cleanHookESP, false) end
 end
 
 local function onMatchOrCharacterReset()
@@ -3922,6 +3918,8 @@ local function onMatchOrCharacterReset()
         vdESPState.hookEspFallbackTick = 0
         vdESPState._loadingCacheVal = false
         vdESPState._loadingCacheExp = 0
+        vdESPState._endedCacheVal = false
+        vdESPState._endedCacheExp = 0
         vdESPState.survivorEXApplyToken = (vdESPState.survivorEXApplyToken or 0) + 1
     end
     lastCapturedRepairRequestId = nil
@@ -15673,7 +15671,6 @@ local lastServerUnfreezeTick = 0
 
 local function performInstantUnfreeze()
     if not scriptRunning then return end
-    if vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro())) then return end
     local char = player.Character
     if not char then return end
     local hum = char:FindFirstChildOfClass("Humanoid")
@@ -15699,6 +15696,8 @@ local function performInstantUnfreeze()
             return
         end
     end
+
+    if vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro())) then return end
 
     -- Safe exclusions: Never interfere if character is actively chained, on a meat hook, or carried by killer
     local isHooked = (isCharacterHooked and isCharacterHooked(char))
