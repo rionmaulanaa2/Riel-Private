@@ -265,22 +265,23 @@ PlayerGui
 
 ### 8.1 Authoritative Game-State Signals
 - **Round State (`ReplicatedStorage`)**:
-  - `ReplicatedStorage:GetAttribute("RoundInProgress")` (`boolean`): `true` during active round / intro; `false` in Lobby / Intermission / post-match (`SurvivorCameraNet`, `KillerCamera`, `EndscreenHold`, `IntroVisibility`, `Spectatormechanic.updateatmosphere`).
-  - `ReplicatedStorage:GetAttribute("RankedState")` (`string`): `"Loading"`, `"Intro"`, `"Live"`, `"Cancelled"`, `"Completed"`.
+  - `ReplicatedStorage:GetAttribute("RoundInProgress")` (`boolean`): `true` during active round / intro; `false` in Lobby / Intermission / post-match (`SurvivorCameraNet`, `KillerCamera`, `EndscreenHold`, `IntroVisibility`, `Spectatormechanic.updateatmosphere`). Note: do NOT treat `RoundInProgress == false` or `Team == Teams.Spectator` alone as Lobby when `CollectionService:HasTag(Character, "PlayingRound")` or active Survivor/Slasher HUDs are active during round transitions.
+  - `ReplicatedStorage:GetAttribute("RankedState")` (`string`): `"Loading"`, `"Intro"`, `"Live"`, `"Cancelled"`, `"Completed"`. Only evaluate `"Cancelled"` / `"Completed"` when `ReplicatedStorage:GetAttribute("RankedMode") == true`.
   - `ReplicatedStorage.MatchResults`: stores per-player round entries keyed by `tostring(UserId)` (with `IsKiller` attribute); bot stand-ins carry `ReplacesUserId` or `RoundBot` + `BotId`.
 - **Player Team (`game:GetService("Teams")`)**:
   - `Teams.Spectator`: Lobby & Spectator players (`verifyscripts` and `Spectatormechanic.updateatmosphere` enforce `Team = Teams.Spectator` in Lobby).
   - `Teams.Survivors`: Active Survivors.
   - `Teams.Killer`: Active Killer.
 - **LocalPlayer Attributes**:
-  - `spectate` (`boolean`) & `spectatingplayer` (`UserId | nil`): Set when spectating via `SpectateController` / `RankedSpectate` (and cleared on stop/return).
+  - `spectate` (`boolean`) & `spectatingplayer` (`UserId | nil | 0 | false`): Set when spectating via `SpectateController` / `RankedSpectate` (check truthy non-zero / non-false rather than mere `~= nil`).
   - `isspectating` (`boolean`) & `killerend` (`boolean`): Set to `true` during `EndscreenClient` / `RankedEndscreenClient` cutscenes and explicitly cleared back to `false` by `EndscreenClient`, `AwardLog`, and `Remotes.Game.verifyscripts`.
-  - `IsDead` (`boolean`), `HasEscaped` (`boolean`), `RankedFinishOrder` (`number | nil`): Set when Survivor is eliminated/escaped (`SurvivorCameraNet` `"out"` state).
+  - `IsDead` (`boolean`), `HasEscaped` (`boolean`), `RankedFinishOrder` (`number | nil | 0`): Set when Survivor is eliminated/escaped (`SurvivorCameraNet` `"out"` state; require `tonumber(RankedFinishOrder) > 0`).
   - Note: `EndscreenResultsReady` / `RankedResultsReady` are notification triggers (consume via `GetAttributeChangedSignal` rather than assuming reset between matches).
 - **Character & GUI Signals**:
+  - `CollectionService:HasTag(Character, "PlayingRound")` (`RankedEndscreenClient`): reliable live round participation tag while in match.
   - `Character:GetAttribute("RoundScriptsActive")`: `true` once intro ends and round scripts are enabled (`false`/nil during `"intro"`).
-  - `Remotes.Game.PlayEndscreen`, `Remotes.Game.showresults`, `Remotes.Game.verifyscripts`, `Remotes.Round`: Client events marking endscreen start, results presentation, Lobby script verification/return, and round end (`false`).
-  - `PlayerGui.Results` and `PlayerGui.EndScreen` (`Enabled == true`): Active endscreen/post-match GUIs (`EndscreenClient` / `AwardLog`).
+  - `Remotes.Game.PlayEndscreen`, `Remotes.Game.showresults`, `Remotes.Game.verifyscripts`, `Remotes.Round`: Client events marking endscreen start, results presentation, Lobby script verification/return, and round state sync. IMPORTANT: `Remotes.Round.OnClientEvent` is ALSO connected by `SurvivorHUD` and `SpectateController` with `nil` / non-boolean mid-round updates — ONLY treat `inRound == false` (strict boolean equality) as round termination, NEVER `if not inRound`. Likewise, `Remotes.Game.verifyscripts` can fire around spawn/UI refresh — do NOT lock end-state off it alone.
+  - `PlayerGui.Results` and `PlayerGui.EndScreen`: IMPORTANT! On PC, `StarterCharacterScripts.Camera resetter` enables ALL non-`-mob`/`-con` `ScreenGui` instances (including `Results` and `EndScreen`) when round scripts activate, and `StarterGui.Results.christmasrewardframe.christmasdeliver` sets child `pc.Visible = true` & `mobile.Visible = true` offscreen (`hiddenX = 1`). Therefore, ONLY treat `PlayerGui.Results` as active post-match results if `Results.Frame.Visible` or `Results.FrameRanked.Visible` is `true` with `AbsoluteSize > 30` (never check generic `Results` descendants). Treat `EndScreen.Enabled` as ended only when no live Survivor/Killer HUD or `PlayingRound` state is active.
 
 ---
 

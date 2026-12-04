@@ -144,7 +144,10 @@ local vdESPState = {
     skillcheckLastScanTick = 0,
     isActualKillerFast = nil,
     isLocalLobbyOrEnded = nil,
-    bindMatchEndSignals = nil
+    bindMatchEndSignals = nil,
+    roleCacheVal = nil,
+    roleCacheExp = 0,
+    genEspFallbackTick = 0
 }
 
 do
@@ -368,15 +371,60 @@ vdESPState.isActualKillerFast = function()
     return false
 end
 
+local function isTruthyGameAttr(obj, attrName)
+    if not obj then return false end
+    local val = obj:GetAttribute(attrName)
+    return val ~= nil and val ~= false and val ~= 0 and val ~= ""
+end
+
+local function isLocalInActiveRoundUIOrTag(myChar)
+    if myChar and CollectionService and CollectionService:HasTag(myChar, "PlayingRound") then
+        return true
+    end
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg then
+        for _, gName in ipairs({ "Survivor", "Survivor-mob", "Survivor-con", "Slasher", "Slasher-mob", "Slasher-con", "KillerGui", "KillerHUD" }) do
+            local g = pg:FindFirstChild(gName)
+            if g and isScreenGuiActive(g) then
+                return true
+            end
+        end
+    end
+    if myChar then
+        if myChar:GetAttribute("isRepairing") == true or myChar:GetAttribute("isHealing") == true
+            or myChar:GetAttribute("isDroppingPallet") == true or myChar:GetAttribute("isUnhooking") == true
+            or myChar:GetAttribute("isExiting") == true or myChar:GetAttribute("isSliding") == true
+            or myChar:GetAttribute("Butcher") == true or myChar:GetAttribute("isAttacking") == true
+            or myChar:GetAttribute("isLunging") == true then
+            return true
+        end
+    end
+    return false
+end
+
 vdESPState.hasGlobalMatchEnded = function()
+    if player:GetAttribute("isspectating") == true
+        or player:GetAttribute("killerend") == true
+        or player:GetAttribute("spectate") == true
+        or isTruthyGameAttr(player, "spectatingplayer") then
+        return true
+    end
+
+    local myChar = player.Character
+    local teamLow = player.Team and player.Team.Name:lower() or ""
+    local onMatchTeam = (teamLow == "killer" or teamLow:find("killer") or teamLow:find("slasher") or teamLow == "survivors" or teamLow:find("survivor"))
+    local deadOrEscapedSelf = (player:GetAttribute("IsDead") == true or player:GetAttribute("HasEscaped") == true or isTruthyGameAttr(player, "RankedFinishOrder"))
+        or (myChar and (myChar:GetAttribute("IsDead") == true or myChar:GetAttribute("HasEscaped") == true or isTruthyGameAttr(myChar, "RankedFinishOrder")))
+    if deadOrEscapedSelf then
+        return true
+    end
+
+    local activelyPlayingMatch = (onMatchTeam or isLocalInActiveRoundUIOrTag(myChar)) and not deadOrEscapedSelf
+
     if vdESPState and (vdESPState.matchEndEventUntil or 0) > tick() then
         if ReplicatedStorage
             and ReplicatedStorage:GetAttribute("RoundInProgress") == true
-            and player:GetAttribute("isspectating") ~= true
-            and player:GetAttribute("killerend") ~= true
-            and player:GetAttribute("spectate") ~= true
-            and player.Team
-            and (player.Team.Name == "Killer" or player.Team.Name == "Survivors") then
+            and activelyPlayingMatch then
             vdESPState.matchEndEventUntil = 0
         else
             return true
@@ -384,20 +432,15 @@ vdESPState.hasGlobalMatchEnded = function()
     end
 
     if ReplicatedStorage then
-        if ReplicatedStorage:GetAttribute("RoundInProgress") == false then
+        if ReplicatedStorage:GetAttribute("RoundInProgress") == false and not activelyPlayingMatch then
             return true
         end
-        local rState = ReplicatedStorage:GetAttribute("RankedState")
-        if rState == "Cancelled" or rState == "Completed" then
-            return true
+        if ReplicatedStorage:GetAttribute("RankedMode") == true then
+            local rState = ReplicatedStorage:GetAttribute("RankedState")
+            if rState == "Cancelled" or rState == "Completed" then
+                return true
+            end
         end
-    end
-
-    if player:GetAttribute("isspectating") == true
-        or player:GetAttribute("killerend") == true
-        or player:GetAttribute("spectate") == true
-        or player:GetAttribute("spectatingplayer") ~= nil then
-        return true
     end
 
     for _, root in ipairs({ workspace, ReplicatedStorage }) do
@@ -425,12 +468,22 @@ vdESPState.hasGlobalMatchEnded = function()
             if gui:IsA("ScreenGui") and gui.Enabled then
                 local gLow = gui.Name:lower()
                 if not gLow:find("windui") and not gLow:find("skillcheck") and not gLow:find("riel") then
-                    if gLow == "results" or gLow == "endscreen"
+                    if gLow == "results" then
+                        -- NOTE: Camera resetter enables Results.Enabled on PC during matches while christmasrewardframe stays Visible=true offscreen!
+                        -- Only treat Results as open when its actual match-end Frame or FrameRanked panel is Visible.
+                        local resFrame = gui:FindFirstChild("Frame") or gui:FindFirstChild("FrameRanked")
+                        if resFrame and resFrame:IsA("GuiObject") and resFrame.Visible and resFrame.AbsoluteSize.X > 30 and resFrame.AbsoluteSize.Y > 30 then
+                            return true
+                        end
+                    elseif gLow == "endscreen"
                         or gLow:find("matchresult") or gLow:find("endscreen") or gLow:find("postgame") or gLow:find("gameover")
                         or gLow:find("roundover") or gLow:find("roundend") or gLow:find("matchend") then
-                        for _, child in ipairs(gui:GetChildren()) do
-                            if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.X > 30 and child.AbsoluteSize.Y > 30 then
-                                return true
+                        -- Camera resetter also enables all non-suffixed ScreenGuis at round start on PC; ignore if actively playing round unless frame genuinely shown
+                        if not activelyPlayingMatch then
+                            for _, child in ipairs(gui:GetChildren()) do
+                                if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.X > 30 and child.AbsoluteSize.Y > 30 then
+                                    return true
+                                end
                             end
                         end
                     end
@@ -444,15 +497,6 @@ end
 vdESPState.isLocalLobbyOrEnded = function()
     local myChar = player.Character
     if not myChar or not myChar.Parent then return true end
-    if player.Team then
-        local tName = player.Team.Name:lower()
-        if tName:find("spectat") or tName:find("lobby") then
-            return true
-        end
-    end
-    if ReplicatedStorage and ReplicatedStorage:GetAttribute("RoundInProgress") == false then
-        return true
-    end
     if vdESPState.hasGlobalMatchEnded() then
         return true
     end
@@ -516,25 +560,38 @@ vdESPState.countLivingMatchSurvivors = function()
 end
 
 vdESPState.detectRole = function()
+    local nowClock = tick()
+    if vdESPState and vdESPState.roleCacheVal and nowClock < (vdESPState.roleCacheExp or 0) then
+        return vdESPState.roleCacheVal
+    end
+    local function finishRole(r)
+        if vdESPState then
+            vdESPState.roleCacheVal = r
+            vdESPState.roleCacheExp = nowClock + 0.20
+        end
+        return r
+    end
+
     local myChar = player.Character
     if not myChar or not myChar.Parent or not myChar:FindFirstChild("HumanoidRootPart") then
         vdESPState.firstMapSeenTick = 0
-        return "Lobby"
+        return finishRole("Lobby")
     end
     local myHum = myChar:FindFirstChildOfClass("Humanoid")
     if myHum and myHum.Health <= 0 then
         vdESPState.firstMapSeenTick = 0
-        return "Lobby"
+        return finishRole("Lobby")
     end
     if isEntityInLobbyOrSpectating and isEntityInLobbyOrSpectating(myChar, player) then
         vdESPState.firstMapSeenTick = 0
-        return "Lobby"
+        return finishRole("Lobby")
     end
+    local isPlayingTag = CollectionService and CollectionService:HasTag(myChar, "PlayingRound")
     if player.Team then
         local tName = player.Team.Name:lower()
-        if tName:find("lobby") or tName:find("spectat") then
+        if (tName:find("lobby") or tName:find("spectat")) and not isPlayingTag and not isLocalInActiveRoundUIOrTag(myChar) then
             vdESPState.firstMapSeenTick = 0
-            return "Lobby"
+            return finishRole("Lobby")
         end
     end
     local pRole = player:GetAttribute("Role") or myChar:GetAttribute("Role")
@@ -542,41 +599,41 @@ vdESPState.detectRole = function()
         local rLower = pRole:lower()
         if rLower == "lobby" or rLower:find("spectat") then
             vdESPState.firstMapSeenTick = 0
-            return "Lobby"
+            return finishRole("Lobby")
         end
     end
     if vdESPState.hasGlobalMatchEnded() then
         vdESPState.firstMapSeenTick = 0
-        return "Lobby"
+        return finishRole("Lobby")
     end
 
     -- Use pure game-state Killer check FIRST (independent of Map folder naming!)
     if vdESPState.isActualKiller() then
         vdESPState.firstMapSeenTick = 0
-        return "Killer"
+        return finishRole("Killer")
     end
 
     -- Confirm player is actively in match as Survivor (not standing in pre-match Lobby or pending Killer spawn)
     if player.Team and player.Team.Name:lower():find("survivor") then
         vdESPState.firstMapSeenTick = 0
-        return "Survivor"
+        return finishRole("Survivor")
     end
     if type(pRole) == "string" and pRole:lower():find("survivor") then
         vdESPState.firstMapSeenTick = 0
-        return "Survivor"
+        return finishRole("Survivor")
     end
-    if CollectionService and (CollectionService:HasTag(myChar, "Survivor") or CollectionService:HasTag(player, "Survivor")) then
+    if CollectionService and (CollectionService:HasTag(myChar, "Survivor") or CollectionService:HasTag(player, "Survivor") or isPlayingTag) then
         vdESPState.firstMapSeenTick = 0
-        return "Survivor"
+        return finishRole("Survivor")
     end
     local pg = player:FindFirstChild("PlayerGui")
     if pg and (isScreenGuiActive(pg:FindFirstChild("Survivor-mob")) or isScreenGuiActive(pg:FindFirstChild("Survivor")) or isScreenGuiActive(pg:FindFirstChild("Survivor-con"))) then
         vdESPState.firstMapSeenTick = 0
-        return "Survivor"
+        return finishRole("Survivor")
     end
     if myChar:GetAttribute("isRepairing") ~= nil or myChar:GetAttribute("isHealing") ~= nil or myChar:GetAttribute("HookCount") ~= nil then
         vdESPState.firstMapSeenTick = 0
-        return "Survivor"
+        return finishRole("Survivor")
     end
 
     -- If another player/NPC is already confirmed Killer (without recursing into isPlayerKiller), we are Survivor
@@ -599,22 +656,22 @@ vdESPState.detectRole = function()
     end
     if otherKillerFound then
         vdESPState.firstMapSeenTick = 0
-        return "Survivor"
+        return finishRole("Survivor")
     end
 
     local hasMap = workspace:FindFirstChild("Map") or workspace:FindFirstChild("map")
     local hasGens = CollectionService and #CollectionService:GetTagged("GeneratorPoint") > 0
     if hasMap or hasGens then
         if (vdESPState.firstMapSeenTick or 0) == 0 then
-            vdESPState.firstMapSeenTick = tick()
-        elseif (tick() - vdESPState.firstMapSeenTick) >= 1.6 then
-            return "Survivor"
+            vdESPState.firstMapSeenTick = nowClock
+        elseif (nowClock - vdESPState.firstMapSeenTick) >= 1.6 then
+            return finishRole("Survivor")
         end
     else
         vdESPState.firstMapSeenTick = 0
     end
 
-    return "Lobby"
+    return finishRole("Lobby")
 end
 
 vdESPState.setToggleSafe = function(toggleObj, desired)
@@ -798,6 +855,7 @@ vdESPState.bindMatchEndSignals = function()
 
     pcall(function()
         ReplicatedStorage:GetAttributeChangedSignal("RoundInProgress"):Connect(function()
+            vdESPState.roleCacheExp = 0
             local inProg = ReplicatedStorage:GetAttribute("RoundInProgress")
             if inProg == true then
                 vdESPState.matchEndEventUntil = 0
@@ -811,22 +869,26 @@ vdESPState.bindMatchEndSignals = function()
         end)
 
         ReplicatedStorage:GetAttributeChangedSignal("RankedState"):Connect(function()
-            local rState = ReplicatedStorage:GetAttribute("RankedState")
-            if rState == "Cancelled" or rState == "Completed" then
-                vdESPState.matchEndEventUntil = tick() + 10.0
-                triggerImmediateMatchEnd("Ranked match ended! Automation turned OFF.")
-            elseif rState == "Intro" or rState == "Live" then
-                vdESPState.matchEndEventUntil = 0
+            vdESPState.roleCacheExp = 0
+            if ReplicatedStorage:GetAttribute("RankedMode") == true then
+                local rState = ReplicatedStorage:GetAttribute("RankedState")
+                if rState == "Cancelled" or rState == "Completed" then
+                    vdESPState.matchEndEventUntil = tick() + 10.0
+                    triggerImmediateMatchEnd("Ranked match ended! Automation turned OFF.")
+                elseif rState == "Intro" or rState == "Live" then
+                    vdESPState.matchEndEventUntil = 0
+                end
             end
         end)
     end)
 
     pcall(function()
         player:GetPropertyChangedSignal("Team"):Connect(function()
+            vdESPState.roleCacheExp = 0
             local t = player.Team
             if t then
                 local low = t.Name:lower()
-                if low:find("spectat") or low:find("lobby") then
+                if (low:find("spectat") or low:find("lobby")) and not isLocalInActiveRoundUIOrTag(player.Character) then
                     triggerImmediateMatchEnd("Returned to Lobby! Automation turned OFF.")
                 elseif (low == "killer" or low:find("survivor"))
                     and player:GetAttribute("isspectating") ~= true
@@ -838,11 +900,14 @@ vdESPState.bindMatchEndSignals = function()
             end
         end)
 
-        for _, attr in ipairs({ "isspectating", "killerend", "spectate", "IsDead", "HasEscaped", "spectatingplayer" }) do
+        for _, attr in ipairs({ "isspectating", "killerend", "spectate", "IsDead", "HasEscaped", "spectatingplayer", "RankedFinishOrder" }) do
             pcall(function()
                 player:GetAttributeChangedSignal(attr):Connect(function()
-                    local val = player:GetAttribute(attr)
-                    if (attr == "spectatingplayer" and val ~= nil) or (attr ~= "spectatingplayer" and val == true) then
+                    vdESPState.roleCacheExp = 0
+                    local isTripped = (attr == "spectatingplayer" or attr == "RankedFinishOrder")
+                        and isTruthyGameAttr(player, attr)
+                        or (player:GetAttribute(attr) == true)
+                    if isTripped then
                         if attr == "isspectating" or attr == "killerend" then
                             vdESPState.matchEndEventUntil = tick() + 10.0
                         end
@@ -862,8 +927,13 @@ vdESPState.bindMatchEndSignals = function()
                     local r = gameRemotes:FindFirstChild(rName)
                     if r and r:IsA("RemoteEvent") then
                         r.OnClientEvent:Connect(function()
-                            vdESPState.matchEndEventUntil = tick() + ((rName == "verifyscripts") and 5.0 or 12.0)
-                            triggerImmediateMatchEnd("Match ended! Returning to Lobby.")
+                            vdESPState.roleCacheExp = 0
+                            if rName == "verifyscripts" then
+                                triggerImmediateMatchEnd("Returned to Lobby.")
+                            else
+                                vdESPState.matchEndEventUntil = tick() + 10.0
+                                triggerImmediateMatchEnd("Match ended! Returning to Lobby.")
+                            end
                         end)
                     end
                 end
@@ -871,7 +941,11 @@ vdESPState.bindMatchEndSignals = function()
             local roundRemote = remotesFolder:FindFirstChild("Round")
             if roundRemote and roundRemote:IsA("RemoteEvent") then
                 roundRemote.OnClientEvent:Connect(function(inRound)
-                    if not inRound then
+                    vdESPState.roleCacheExp = 0
+                    if inRound == true then
+                        vdESPState.matchEndEventUntil = 0
+                        vdESPState.matchFinishedHandled = false
+                    elseif inRound == false then
                         vdESPState.matchEndEventUntil = tick() + 8.0
                         triggerImmediateMatchEnd("Round finished! Returning to Lobby.")
                     end
@@ -911,19 +985,24 @@ task.spawn(function()
                     vdESPState.lastAppliedKillerRole = nil
                     vdESPState.killerSawLivingSurvivor = false
                     vdESPState.killerNoSurvivorsSince = 0
-                    -- Always force Auto Catch EX / Survivor EX OFF while in Lobby
-                    local anyActiveInLobby = autoCatchEXEnabled
+                    -- Always force Auto Catch EX / Auto Catch OFF while in Lobby
+                    if autoCatchEXEnabled
                         or autoCatchEnabled
                         or (vdESPState.autoCatchEXToggle and vdESPState.autoCatchEXToggle.Value == true)
-                        or (vdESPState.autoCatchToggle and vdESPState.autoCatchToggle.Value == true)
-                        or vdESPState.autoExitEXEnabled
-                        or vdESPState.autoLeverEXEnabled
-                        or ghostRepairEXEnabled
-                        or vdESPState.autoFleeEnabled
-                        or vdESPState.fleeKnockEXEnabled
-                        or vdESPState.rescueEXEnabled
-                    if anyActiveInLobby then
-                        vdESPState.shutdownAllEXOnMatchEnd(nil)
+                        or (vdESPState.autoCatchToggle and vdESPState.autoCatchToggle.Value == true) then
+                        vdESPState.applyRoleKillerEX("Lobby")
+                    end
+                    -- Only force Survivor EX OFF while idle in Lobby if match-end / spectate UI is confirmed active
+                    if vdESPState.hasGlobalMatchEnded() then
+                        local anySurvivorActiveInEnded = vdESPState.autoExitEXEnabled
+                            or vdESPState.autoLeverEXEnabled
+                            or ghostRepairEXEnabled
+                            or vdESPState.autoFleeEnabled
+                            or vdESPState.fleeKnockEXEnabled
+                            or vdESPState.rescueEXEnabled
+                        if anySurvivorActiveInEnded then
+                            vdESPState.shutdownAllEXOnMatchEnd(nil)
+                        end
                     end
                 end
             else
@@ -1242,23 +1321,27 @@ isEntityInLobbyOrSpectating = function(char, plr)
     if not char and not plr then return true end
     plr = plr or (char and Players:GetPlayerFromCharacter(char))
 
+    local isPlayingTag = char and CollectionService and CollectionService:HasTag(char, "PlayingRound")
     if plr then
-        if plr.Team then
-            local tName = plr.Team.Name:lower()
-            if tName:find("spectat") or tName:find("lobby") then
-                return true
-            end
-        end
         if plr:GetAttribute("InLobby") == true or plr:GetAttribute("Lobby") == true
             or plr:GetAttribute("Spectating") == true or plr:GetAttribute("Spectator") == true
-            or plr:GetAttribute("spectate") == true or plr:GetAttribute("spectatingplayer") ~= nil
+            or plr:GetAttribute("spectate") == true or isTruthyGameAttr(plr, "spectatingplayer")
             or plr:GetAttribute("isspectating") == true or plr:GetAttribute("killerend") == true then
             return true
         end
         if plr:GetAttribute("IsDead") == true or plr:GetAttribute("Sacrificed") == true
             or plr:GetAttribute("HasEscaped") == true or plr:GetAttribute("Escaped") == true
-            or plr:GetAttribute("RankedFinishOrder") ~= nil then
+            or isTruthyGameAttr(plr, "RankedFinishOrder") then
             return true
+        end
+        if plr.Team then
+            local tName = plr.Team.Name:lower()
+            if (tName:find("spectat") or tName:find("lobby")) and not isPlayingTag then
+                -- For local player, also avoid flagging Lobby if active match HUD/gameplay attributes are running
+                if plr ~= player or not isLocalInActiveRoundUIOrTag(char) then
+                    return true
+                end
+            end
         end
     end
 
@@ -1271,7 +1354,7 @@ isEntityInLobbyOrSpectating = function(char, plr)
         end
         if char:GetAttribute("IsDead") == true or char:GetAttribute("Sacrificed") == true
             or char:GetAttribute("HasEscaped") == true or char:GetAttribute("Escaped") == true
-            or char:GetAttribute("RankedFinishOrder") ~= nil then
+            or isTruthyGameAttr(char, "RankedFinishOrder") then
             return true
         end
         local lobby = workspace:FindFirstChild("Lobby")
@@ -1906,14 +1989,22 @@ local function onMatchOrCharacterReset()
         vdESPState.skillcheckCachedCheck = nil
         vdESPState.skillcheckLastScanTick = 0
         vdESPState.aimNullSearchUntil = 0
+        vdESPState.roleCacheVal = nil
+        vdESPState.roleCacheExp = 0
+        vdESPState.genEspFallbackTick = 0
     end
     lastCapturedRepairRequestId = nil
     lastCapturedGenModel = nil
     lastCapturedGenPoint = nil
     lastCapturedHealRequestId = nil
     if unlockCameraAndMovement then unlockCameraAndMovement() end
-    if vdESPState and vdESPState.detectRole and vdESPState.detectRole() == "Lobby" and vdESPState.shutdownAllEXOnMatchEnd then
-        vdESPState.shutdownAllEXOnMatchEnd(nil)
+    if vdESPState and vdESPState.detectRole and vdESPState.detectRole() == "Lobby" then
+        if vdESPState.applyRoleKillerEX then
+            vdESPState.applyRoleKillerEX("Lobby")
+        end
+        if vdESPState.hasGlobalMatchEnded and vdESPState.hasGlobalMatchEnded() and vdESPState.shutdownAllEXOnMatchEnd then
+            vdESPState.shutdownAllEXOnMatchEnd(nil)
+        end
     end
 end
 
@@ -2851,10 +2942,16 @@ vdESPState.genToggle = V_ESPSection:Toggle({
                         end)
                     end
                     if #candidateGens == 0 then
-                        for _, obj in ipairs(workspace:GetDescendants()) do
-                            if not genESPEnabled then break end
-                            addGenCandidate(obj)
+                        local nowGenTick = tick()
+                        if (nowGenTick - (vdESPState.genEspFallbackTick or 0)) >= 5.0 then
+                            vdESPState.genEspFallbackTick = nowGenTick
+                            for _, obj in ipairs(workspace:GetDescendants()) do
+                                if not genESPEnabled then break end
+                                addGenCandidate(obj)
+                            end
                         end
+                    else
+                        vdESPState.genEspFallbackTick = 0
                     end
 
                     for _, obj in ipairs(candidateGens) do
