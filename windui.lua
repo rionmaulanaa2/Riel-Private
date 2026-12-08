@@ -7098,9 +7098,17 @@ al.Position=UDim2.new(1,0,ah.Window.NewElements and 0 or 0.5,0)
 
 function ai.Set(an,ao,ap,aq)
 if aj then
-am:Set(ao,ap,aq or false)
-ak=ao
-ai.Value=ao
+-- The switch widget reads its STATE from the 2nd forwarded slot (`aw`) and fires the user
+-- Callback - with that same state - unless the 3rd slot is exactly `false`
+-- (windui.lua:6684, 6770-6774). The old forwarding `am:Set(ao,ap,aq or false)` put the
+-- DOCUMENTED arguments (value, isCallback, isAnim) into the wrong slots, so every switch
+-- rendered OFF and its Callback NEVER ran (creation: ai:Set(ak,false,...) and click:
+-- ai:Set(not ai.Value,nil,...) -> state = false/nil, fire flag = false).
+-- => forward the VALUE into the STATE slot and the "fire the Callback" flag into the FIRE
+--    slot so the widget behaves like the documented Set(value, isCallback, isAnim).
+am:Set(an,an,ap~=false,aq)
+ak=an
+ai.Value=an
 end
 end
 

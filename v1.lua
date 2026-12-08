@@ -1,10 +1,10 @@
 -- ============================================================
 -- RIEL PRIVATE: OFFICIALLY RESTORED WINDUI ARCHITECTURE (MONTH 10)
--- Version: 1.46
+-- Version: 1.47
 -- 100% Pure Lua 5.1 & Delta Executor Android Compatibility
 -- ============================================================
 
-local RIEL_VERSION = "1.46"
+local RIEL_VERSION = "1.47"
 
 print("==================================================")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Initializing Script on Delta Executor...")
@@ -2570,33 +2570,27 @@ vdESPState.detectRole = function()
     return finishRole("Lobby")
 end
 
--- WindUI Toggle element API (ground truth from windui.lua):
+-- WindUI Toggle element API (ground truth from windui.lua, AFTER the v1.47 library fix):
 --   element.Value  -> current boolean state (plain field; windui.lua:7024, written at 7103)
---   element:Set(a, b, c) -> windui.lua:7099-7105
---        ai.Set(an,ao,ap,aq) forwards `am:Set(ao,ap,aq or false)` to the switch widget
---        (windui.lua:7101), and the widget reads the STATE from the 2nd forwarded slot while
---        the 3rd slot only decides whether the user Callback fires
---        (`ax = ax ~= false`, windui.lua:6770, callback gets the state at 6774).
---        The 4th argument of element:Set is dropped by windui (`aq or false`).
---        => The vendored build is NOT self-consistent about WHICH public slot carries the
---           state, so we always pass the wanted state in BOTH public slots. That keeps the
---           switch visuals, element.Value and the user Callback correct under either layout.
+--   element:Set(value, isCallback, isAnim) -> windui.lua:7099-7113
+--        ai.Set(an,ao,ap,aq) forwards `am:Set(an,an,ap ~= false,aq)` to the switch widget:
+--        the widget reads its STATE from the 2nd forwarded slot (`aw`) and fires the user
+--        Callback - with that same state - unless the 3rd slot is exactly `false`
+--        (`ax = ax ~= false`, windui.lua:6770, callback payload at 6774).
+--        (Before the fix the arguments were forwarded into the wrong slots, so EVERY switch
+--         rendered OFF and its Callback never ran - neither at creation nor on a click.)
 --   Section:Toggle() RETURNS the element object (windui.lua:11690), so it MUST be captured
 --   to be driven at all.
 --   GOTCHAS:
 --     * element:Set must be called with COLON syntax. `element.Set(true)` passes `true` as
 --       `self`, so the state argument becomes nil -> the switch would be forced OFF.
 --     * A LOCKED element ignores Set() entirely (windui.lua:7100).
---     * `Default = true` only seeds element.Value; WindUI calls the initial Set() with the
---       state slot = false, so a `Default = true` switch starts OFF and its Callback never
---       runs at creation time (windui.lua:7107). The role auto-apply therefore has to switch
---       it back ON explicitly.
+--     * The Callback does NOT run at creation time (the initial Set() passes isCallback=false,
+--       windui.lua:7107), so every feature flag must be seeded explicitly.
 --     * element.Value = true on its own is NOT enough: it does not update the switch visuals
 --       and does not run the Callback (the feature flags would stay stale).
---   => `element.Value` is ALSO not a reliable "already applied" marker: WindUI seeds it from
---      `Default` (windui.lua:7024) but creates the switch widget in the OFF state
---      (windui.lua:7107 -> `ai:Set(ak, false, ...)`), so a `Default = true` toggle reports
---      Value = true while the widget is still OFF and its Callback never ran. The early-out
+--   => `element.Value` is ALSO not a reliable "already applied" marker: it is only seeded from
+--      `Default` and is never updated by a click that the widget rejected. The early-out
 --      below therefore compares against OUR OWN cache of the last state we pushed, so the
 --      first apply always syncs the widget AND fires the Callback exactly once.
 vdESPState.setToggleSafe = function(toggleObj, desired)
@@ -2616,25 +2610,14 @@ vdESPState.setToggleSafe = function(toggleObj, desired)
         return true
     end
     applied[key] = want
-    local ok = true
-    if want then
-        -- State in both public slots + "fire the Callback" flag -> the switch animates ON and
-        -- the user Callback receives the new state exactly once.
-        ok = pcall(function()
-            toggleObj:Set(true, true, true)
-        end)
-    else
-        -- Switching OFF: suppress the built-in Callback (3rd slot = false works for both
-        -- layouts) and fire it ourselves exactly once, so the feature flag behind the switch
-        -- can never stay stale.
-        ok = pcall(function()
-            toggleObj:Set(false, false, false)
-        end)
-        local cb = toggleObj.Callback
-        if type(cb) == "function" then
-            pcall(function() cb(false) end)
-        end
-    end
+    -- WindUI (fixed vendored build, windui.lua:7099): element:Set(value, isCallback, isAnim)
+    --   -> the switch widget now receives the VALUE as its state and fires the user Callback
+    --      exactly once with that state (windui.lua:6684, 6770-6774). The 2nd argument is the
+    --      "fire the Callback" flag, so it must stay `true` for BOTH directions: the Callback
+    --      is what keeps the feature flags (and therefore the behaviour) in sync.
+    local ok = pcall(function()
+        toggleObj:Set(want, true, true)
+    end)
     -- Guarantee the logical state even if the widget refused the update.
     if toggleObj.Value ~= want then
         pcall(function() toggleObj.Value = want end)
