@@ -1,10 +1,10 @@
 -- ============================================================
 -- RIEL PRIVATE: OFFICIALLY RESTORED WINDUI ARCHITECTURE (MONTH 10)
--- Version: 1.45
+-- Version: 1.46
 -- 100% Pure Lua 5.1 & Delta Executor Android Compatibility
 -- ============================================================
 
-local RIEL_VERSION = "1.45"
+local RIEL_VERSION = "1.46"
 
 print("==================================================")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Initializing Script on Delta Executor...")
@@ -1836,6 +1836,9 @@ local exPostKnockWaitDuration = 3
 local exPostKnockPauseActive = false
 local ghostRepairEXEnabled = false
 local ghostRepairEXSession = 0
+-- Forward declaration: the Survivor role auto-apply has to be able to switch
+-- "Auto Return to Surface" back ON even though the toggle lives further down.
+local ghostAutoReturn = true
 local currentGhostEXPoint = nil
 local currentGhostEXModel = nil
 local ghostEXHoldPos = nil
@@ -1922,7 +1925,7 @@ local vdESPState = {
     unlockCameraAndMovement = nil,
     stopGhostRepair = nil,
     resolveGeneratorInstance = nil,
-    ghostDepthOffset = 7.0,
+    ghostDepthOffset = 3.2,
     safeTeleportStep = 3.5,
     fireDisableCollision = nil,
     fireEnableCollision = nil,
@@ -2568,30 +2571,74 @@ vdESPState.detectRole = function()
 end
 
 -- WindUI Toggle element API (ground truth from windui.lua):
---   element.Value                   -> current boolean state (plain field; windui.lua:7024, written at 7103)
---   element:Set(value, isCallback, isAnim)
---        value      -> the new boolean state (stored into element.Value, windui.lua:7103)
---        isCallback -> ONLY the exact value `false` suppresses the user Callback (nil / true FIRES it,
---                      windui.lua:6770 "ax = ax ~= false"); the Callback receives the new state (6774)
---        isAnim     -> true = snap the switch instantly, false/nil = play the 0.35s tween (windui.lua:6685)
---   Section:Toggle() RETURNS the element object (windui.lua:11690), so it MUST be captured to be driven.
+--   element.Value  -> current boolean state (plain field; windui.lua:7024, written at 7103)
+--   element:Set(a, b, c) -> windui.lua:7099-7105
+--        ai.Set(an,ao,ap,aq) forwards `am:Set(ao,ap,aq or false)` to the switch widget
+--        (windui.lua:7101), and the widget reads the STATE from the 2nd forwarded slot while
+--        the 3rd slot only decides whether the user Callback fires
+--        (`ax = ax ~= false`, windui.lua:6770, callback gets the state at 6774).
+--        The 4th argument of element:Set is dropped by windui (`aq or false`).
+--        => The vendored build is NOT self-consistent about WHICH public slot carries the
+--           state, so we always pass the wanted state in BOTH public slots. That keeps the
+--           switch visuals, element.Value and the user Callback correct under either layout.
+--   Section:Toggle() RETURNS the element object (windui.lua:11690), so it MUST be captured
+--   to be driven at all.
 --   GOTCHAS:
---     * element:Set must be called with COLON syntax. `element.Set(true)` passes `true` as `self`,
---       so the state argument becomes nil -> the switch would be forced OFF.
+--     * element:Set must be called with COLON syntax. `element.Set(true)` passes `true` as
+--       `self`, so the state argument becomes nil -> the switch would be forced OFF.
 --     * A LOCKED element ignores Set() entirely (windui.lua:7100).
---     * `Default = true` only seeds element.Value; WindUI calls the initial Set() with
---       isCallback = false (windui.lua:7107) so the user Callback NEVER runs at creation time.
---     * element.Value = true on its own is NOT enough: it does not update the switch visuals and
---       does not run the Callback (the feature flags would stay stale).
+--     * `Default = true` only seeds element.Value; WindUI calls the initial Set() with the
+--       state slot = false, so a `Default = true` switch starts OFF and its Callback never
+--       runs at creation time (windui.lua:7107). The role auto-apply therefore has to switch
+--       it back ON explicitly.
+--     * element.Value = true on its own is NOT enough: it does not update the switch visuals
+--       and does not run the Callback (the feature flags would stay stale).
+--   => `element.Value` is ALSO not a reliable "already applied" marker: WindUI seeds it from
+--      `Default` (windui.lua:7024) but creates the switch widget in the OFF state
+--      (windui.lua:7107 -> `ai:Set(ak, false, ...)`), so a `Default = true` toggle reports
+--      Value = true while the widget is still OFF and its Callback never ran. The early-out
+--      below therefore compares against OUR OWN cache of the last state we pushed, so the
+--      first apply always syncs the widget AND fires the Callback exactly once.
 vdESPState.setToggleSafe = function(toggleObj, desired)
     if not toggleObj then return false end
     if type(toggleObj.Set) ~= "function" then return false end
     if toggleObj.Locked then return false end
-    -- Already in the wanted state: skip so we never re-fire a Callback that starts a worker thread.
-    if toggleObj.Value == desired then return true end
-    local ok = pcall(function()
-        toggleObj:Set(desired, true, true)
-    end)
+    local want = (desired == true)
+    local applied = vdESPState._toggleAppliedState
+    if not applied then
+        applied = {}
+        vdESPState._toggleAppliedState = applied
+    end
+    local key = tostring(toggleObj)
+    -- Already pushed by us AND the element still reports the wanted state: skip, so we never
+    -- re-fire a Callback that (re)starts a worker thread.
+    if applied[key] ~= nil and applied[key] == want and toggleObj.Value == want then
+        return true
+    end
+    applied[key] = want
+    local ok = true
+    if want then
+        -- State in both public slots + "fire the Callback" flag -> the switch animates ON and
+        -- the user Callback receives the new state exactly once.
+        ok = pcall(function()
+            toggleObj:Set(true, true, true)
+        end)
+    else
+        -- Switching OFF: suppress the built-in Callback (3rd slot = false works for both
+        -- layouts) and fire it ourselves exactly once, so the feature flag behind the switch
+        -- can never stay stale.
+        ok = pcall(function()
+            toggleObj:Set(false, false, false)
+        end)
+        local cb = toggleObj.Callback
+        if type(cb) == "function" then
+            pcall(function() cb(false) end)
+        end
+    end
+    -- Guarantee the logical state even if the widget refused the update.
+    if toggleObj.Value ~= want then
+        pcall(function() toggleObj.Value = want end)
+    end
     return ok
 end
 
@@ -2617,8 +2664,13 @@ end
 
 vdESPState.applyRoleSurvivorEX = function(role)
     if role == "Survivor" then
-        if not (vdESPState.fleeKnockEXToggle and vdESPState.autoFleeToggle and vdESPState.rescueEXToggle and vdESPState.autoLeverEXToggle and vdESPState.ghostRepairEXToggle and vdESPState.autoReturnSurfaceToggle) then
+        if not (vdESPState.fleeKnockEXToggle and vdESPState.autoFleeToggle and vdESPState.rescueEXToggle and vdESPState.autoLeverEXToggle and vdESPState.ghostRepairEXToggle) then
             return false
+        end
+        -- The "Auto Return to Surface" behaviour is switched on explicitly (not only through
+        -- the widget), so the Survivor automation can never stay buried without a way back.
+        if vdESPState.applyAutoReturnSurface then
+            vdESPState.applyAutoReturnSurface(true)
         end
         vdESPState.survivorEXApplyToken = (vdESPState.survivorEXApplyToken or 0) + 1
         local applyToken = vdESPState.survivorEXApplyToken
@@ -2652,9 +2704,8 @@ vdESPState.applyRoleSurvivorEX = function(role)
                     return
                 end
                 if tgl then
-                    -- NOTE: `ghostAutoReturn` is declared further down this file, so it is NOT in
-                    -- scope here. The toggle Callback (which runs inside WindUI's Set) is the single
-                    -- source of truth for that flag and it fires on every successful Set().
+                    -- `ghostAutoReturn` is forward-declared at the top of this file, so the
+                    -- behaviour flag and the widget are kept in sync by the same Set() call.
                     vdESPState.setToggleSafe(tgl, true)
                 end
                 task.wait(0.04)
@@ -2669,7 +2720,11 @@ vdESPState.applyRoleSurvivorEX = function(role)
         vdESPState.setToggleSafe(vdESPState.rescueEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoFleeToggle, false)
         vdESPState.setToggleSafe(vdESPState.fleeKnockEXToggle, false)
-        vdESPState.setToggleSafe(vdESPState.autoReturnSurfaceToggle, false)
+        -- The runtime flag is switched off explicitly as well (the widget alone is not enough:
+        -- the "Auto Return to Surface" behaviour flag lives outside the toggle element).
+        if vdESPState.applyAutoReturnSurface then
+            vdESPState.applyAutoReturnSurface(false)
+        end
         return true
     end
 end
@@ -2731,41 +2786,89 @@ vdESPState.shutdownAllEXOnMatchEnd = function(notifyMsg)
     end
 end
 
-V_RoleSection:Toggle({
-    Title = "Auto Role ESP",
-    Description = "Auto-detects Killer/Survivor role: enables Survivor, Generator & Killer ESP for Survivor; Hook & Survivor ESP for Killer",
-    Default = true,
-    Callback = function(v)
-        vdESPState.autoRoleESPEnabled = v
-        if v then
-            vdESPState.lastAppliedRole = nil
+-- The three master role toggles are captured on vdESPState so their state can be read back
+-- (element.Value) and so they can be forced ON at creation: WindUI creates a `Default = true`
+-- switch in the OFF state and never runs its Callback (windui.lua:7107), so without this the
+-- widget would stay visually OFF while the feature flags were already enabled.
+do
+    local roleToggleRef = nil
+    roleToggleRef = V_RoleSection:Toggle({
+        Title = "Auto Role ESP",
+        Description = "Auto-detects Killer/Survivor role: enables Survivor, Generator & Killer ESP for Survivor; Hook & Survivor ESP for Killer",
+        Default = true,
+        -- The state is read from the element itself (element.Value): WindUI forwards the switch
+        -- state in a different slot than the one the Callback receives (windui.lua:7099-7107),
+        -- so the callback argument can be nil/stale while element.Value is always up to date.
+        Callback = function(v)
+            local state = (roleToggleRef and roleToggleRef.Value)
+            if state == nil then
+                state = (v == true)
+            end
+            vdESPState.autoRoleESPEnabled = (state == true)
+            if vdESPState.autoRoleESPEnabled then
+                vdESPState.lastAppliedRole = nil
+            end
         end
+    })
+    vdESPState.autoRoleESPToggle = roleToggleRef
+    vdESPState.autoRoleESPEnabled = true
+    if vdESPState.setToggleSafe then
+        vdESPState.setToggleSafe(roleToggleRef, true)
     end
-})
+    vdESPState.autoRoleESPEnabled = true
+end
 
-V_RoleSection:Toggle({
-    Title = "Auto Survivor EX",
-    Description = "Automatically activates all Survivor EX features when Survivor and turns them OFF when match ends or Killer",
-    Default = true,
-    Callback = function(v)
-        vdESPState.autoSurvivorEXEnabled = v
-        if v then
-            vdESPState.lastAppliedEXRole = nil
+do
+    local survExToggleRef = nil
+    survExToggleRef = V_RoleSection:Toggle({
+        Title = "Auto Survivor EX",
+        Description = "Automatically activates all Survivor EX features when Survivor and turns them OFF when match ends or Killer",
+        Default = true,
+        -- State read from the element itself (see "Auto Role ESP" for the WindUI slot detail)
+        Callback = function(v)
+            local state = (survExToggleRef and survExToggleRef.Value)
+            if state == nil then
+                state = (v == true)
+            end
+            vdESPState.autoSurvivorEXEnabled = (state == true)
+            if vdESPState.autoSurvivorEXEnabled then
+                vdESPState.lastAppliedEXRole = nil
+            end
         end
+    })
+    vdESPState.autoSurvivorEXToggle = survExToggleRef
+    vdESPState.autoSurvivorEXEnabled = true
+    if vdESPState.setToggleSafe then
+        vdESPState.setToggleSafe(survExToggleRef, true)
     end
-})
+    vdESPState.autoSurvivorEXEnabled = true
+end
 
-V_RoleSection:Toggle({
-    Title = "Auto Killer Catch EX",
-    Description = "Automatically enables Auto Catch EX when playing Killer and turns it OFF when match finishes",
-    Default = true,
-    Callback = function(v)
-        vdESPState.autoKillerEXEnabled = v
-        if v then
-            vdESPState.lastAppliedKillerRole = nil
+do
+    local killerExToggleRef = nil
+    killerExToggleRef = V_RoleSection:Toggle({
+        Title = "Auto Killer Catch EX",
+        Description = "Automatically enables Auto Catch EX when playing Killer and turns it OFF when match finishes",
+        Default = true,
+        -- State read from the element itself (see "Auto Role ESP" for the WindUI slot detail)
+        Callback = function(v)
+            local state = (killerExToggleRef and killerExToggleRef.Value)
+            if state == nil then
+                state = (v == true)
+            end
+            vdESPState.autoKillerEXEnabled = (state == true)
+            if vdESPState.autoKillerEXEnabled then
+                vdESPState.lastAppliedKillerRole = nil
+            end
         end
+    })
+    vdESPState.autoKillerEXToggle = killerExToggleRef
+    vdESPState.autoKillerEXEnabled = true
+    if vdESPState.setToggleSafe then
+        vdESPState.setToggleSafe(killerExToggleRef, true)
     end
-})
+    vdESPState.autoKillerEXEnabled = true
+end
 
 V_RoleSection:Toggle({
     Title = "Auto Role Adapt",
@@ -4139,16 +4242,31 @@ pcall(function()
     --                 -> the character ends up EXACTLY on the tagged "GeneratorPoint"
     -- The server validates the repair against the REAL character position, so the requested
     -- depth below the repair point is what decides whether the repair is accepted:
-    --   depth >= 5.6 : "burial" mode (hide under the floor, never deeper than 7.8 studs)
-    --   depth 0.1-5.5: "reach" mode (climb towards the repair point until inside the server radius)
-    --   depth <= 0.5 : occupy the EXACT repair point position (game-equivalent repair position)
-    vdESPState.computeGenUndergroundPoint = function(pt, genModel, desiredBelowPt, cachedFloorY)
+    --   depth 0.1-3.2 : "buried but REACHABLE" (still inside GENERATOR_DETECTION_RADIUS = 4)
+    --   depth <= 0.5   : occupy the EXACT repair point position (game-equivalent repair position)
+    --
+    -- BUG-2 (fix): the repair depth used to start at 7 studs, i.e. FAR outside the radius the
+    -- server accepts, so the very first RepairEvent was always rejected and the character just
+    -- sat under the floor for ~19s per generator before the ladder climbed back into range.
+    -- The repair depth is therefore hard-capped to vdESPState.maxRepairDepth (3.2 studs) for
+    -- every REPAIR caller; the deep "travel under the map" positions (auto-flee / killer
+    -- travel) keep using the uncapped path because they never repair a generator.
+    vdESPState.maxRepairDepth = 3.2
+    vdESPState.computeGenUndergroundPoint = function(pt, genModel, desiredBelowPt, cachedFloorY, maxDepth)
         if not pt or not pt.Parent then return nil, nil end
         local depth = tonumber(desiredBelowPt)
         if not depth then
             depth = math.clamp(tonumber(vdESPState and vdESPState.ghostDepthOffset) or 7.0, 5.6, 7.6)
         end
-        depth = math.clamp(depth, 0, 8.2)
+        -- Hard cap: the repair is only accepted while the character is inside
+        -- GENERATOR_DETECTION_RADIUS (4 studs, 3D - dump 70752) / the game's own force-stop
+        -- radius of 5 studs (dump 72904). Callers that never repair (auto-flee travel) do not
+        -- pass a cap and keep their deep positions.
+        local cap = 8.2
+        if maxDepth ~= nil then
+            cap = math.clamp(tonumber(maxDepth) or 8.2, 0, 8.2)
+        end
+        depth = math.clamp(depth, 0, cap)
         -- Exactly on the repair point: identical to the position the game itself repairs from
         if depth <= 0.5 then
             return Vector3.new(pt.Position.X, pt.Position.Y, pt.Position.Z), cachedFloorY
@@ -4178,9 +4296,17 @@ pcall(function()
     --   dump 73129  script:SetAttribute("RepairRequestId", <GUID>)
     --   dump 73784  the character-local "CheckInterractable" script holds those attributes
     --   dump 73130  RepairEvent:FireServer(repairPoint, true, nil, requestId, character)
-    -- NOTE: "RepairRequestId" is deliberately NOT written to CheckInterractable, because the
-    -- game's own client cancels the local repair whenever the server echoes a RepairAnim whose
-    -- requestId matches that attribute (dump 73372-73395), which would clear "isRepairing".
+    --
+    -- CRITICAL (bug fix): "RepairRequestId" MUST be written to the character-local
+    -- "CheckInterractable" script, NOT to the character. The game only plays the repair
+    -- animation when the requestId echoed by the server matches the one stored on that
+    -- script (dump 75274: `if p439 and motherscript:GetAttribute("RepairRequestId") ~= p439
+    -- then return end`), and the repair animation is the ONLY thing that reports progress to
+    -- the server (`RepairVFX:FireServer()` on the animation's "spark" marker, dump 76338).
+    -- Writing the id to the character instead (the game never reads that) made the server's
+    -- RepairAnim be ignored, so no animation, no RepairVFX, no generator progress.
+    -- The game also re-reads the id from that script when it reports a skillcheck failure
+    -- (dump 76386), so keeping both in sync is the protocol-correct behaviour.
     vdESPState.applyGameRepairAttributes = function(char, requestId, isRepairing)
         if not char then return end
         local active = (isRepairing == true)
@@ -4188,7 +4314,14 @@ pcall(function()
             local inter = char:FindFirstChild("CheckInterractable") or char:FindFirstChild("motherscript")
             if inter then
                 inter:SetAttribute("isRepairing", active)
+                if active and type(requestId) == "string" and requestId ~= "" then
+                    inter:SetAttribute("RepairRequestId", requestId)
+                elseif not active then
+                    inter:SetAttribute("RepairRequestId", nil)
+                end
             end
+            -- The server mirrors the action state onto the character (the script detects a
+            -- Survivor through character.isRepairing), so keep the character copy in sync too.
             char:SetAttribute("isRepairing", active)
             if active and type(requestId) == "string" and requestId ~= "" then
                 char:SetAttribute("RepairRequestId", requestId)
@@ -4198,15 +4331,27 @@ pcall(function()
         end)
     end
 
+    -- Keeps the "Auto Return to Surface" behaviour and its UI toggle in sync.
+    -- Used by the Survivor role auto-apply (BUG: the auto-apply never switched it back on).
+    vdESPState.applyAutoReturnSurface = function(desired)
+        local want = (desired ~= false)
+        vdESPState.setToggleSafe(vdESPState.autoReturnSurfaceToggle, want)
+        ghostAutoReturn = want
+        return want
+    end
+
     -- ADAPTIVE REPAIR DEPTH LADDER (studs BELOW the tagged "GeneratorPoint")
     -- Shared by "Underground Ghost Repair" and "Underground Repair Generator EX".
     -- The server validates a repair against the REAL character position: the game itself only
     -- allows a repair to start within GENERATOR_DETECTION_RADIUS (4 studs, 3D) of the repair
     -- point and force-stops it beyond 5 studs (game dump v2.lua:70752, 70855, 72904), and the
-    -- game's own repair position is exactly the repair point (dump 73120). So both features
-    -- start deep (hidden from the Killer) and climb this ladder whenever the generator stops
-    -- progressing, ending on the exact repair point position which the server must accept.
-    vdESPState.repairDepthLadder = { 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0 }
+    -- game's own repair position is exactly the repair point (dump 73120).
+    -- BUG-2 (fix): the ladder used to start at 7.0 studs - OUTSIDE the acceptance radius - so
+    -- the first RepairEvent of every generator was always rejected and the character just idled
+    -- under the floor for ~19s before the ladder climbed back into range. The ladder now starts
+    -- INSIDE the radius (3.2 studs below the repair point, still "underground") and only climbs
+    -- further if the generator still does not progress.
+    vdESPState.repairDepthLadder = { 3.2, 2.8, 2.4, 2.0, 1.6, 1.2, 0.8, 0.4, 0.0 }
     vdESPState.repairDepthIndex = 1
     vdESPState.repairDepth = function()
         return vdESPState.repairDepthLadder[math.clamp(vdESPState.repairDepthIndex, 1, #vdESPState.repairDepthLadder)] or 0.0
@@ -4402,7 +4547,7 @@ pcall(function()
 
         -- Tier 3: Server-synced discrete 17-stud underground hops (0.24s) with strict subCeilingY & real-time Killer steering
         curPos = myHrp.Position
-        local subDepth = math.clamp(math.max(tonumber(vdESPState and vdESPState.ghostDepthOffset) or 7.0, 6.4), 6.4, 8.8)
+        local subDepth = math.clamp(math.max(7.0, 6.4), 6.4, 8.8)
         local initFloorY = (setCollisionFalse and vdESPState.findFloorYBelow) and vdESPState.findFloorYBelow(curPos.X, curPos.Y + 6.0, curPos.Z, nil) or nil
         local subStartY = initFloorY and math.min(curPos.Y, initFloorY - subDepth) or math.min(curPos.Y, targetPos.Y)
         local subCeilingY = setCollisionFalse and (math.max(subStartY, targetPos.Y) + 0.35) or math.huge
@@ -7891,9 +8036,9 @@ V_ObjectiveSection:Toggle({
 -- 4.1 UNDERGROUND GHOST REPAIR (SUBTERRANEAN PROXIMITY AUTO REPAIR)
 -- ============================================================
 local ghostRepairEnabled = false
-local ghostDepthOffset = 7.0
+local ghostDepthOffset = 3.2
 local ghostRepairPulseInterval = 0.8
-local ghostAutoReturn = true
+ghostAutoReturn = true
 local ghostRepairSession = 0
 local currentGhostGenPoint = nil
 local currentGhostGenModel = nil
@@ -8002,9 +8147,10 @@ local function startGhostRepairThread()
     local thisSession = ghostRepairSession
 
     -- Position the character relative to the tagged repair point.
-    -- Rung 1 keeps the configured underground depth (hidden from the Killer), every following
-    -- rung climbs towards the repair point because the server validates the repair against the
-    -- REAL character position (game dump v2.lua:70752, 72904, 73120).
+    -- Rung 1 keeps the configured underground depth (hidden from the Killer, but still INSIDE
+    -- the radius the server accepts), every following rung climbs towards the repair point
+    -- because the server validates the repair against the REAL character position
+    -- (game dump v2.lua:70752, 72904, 73120).
     local function ghostDesiredPos(pt, model)
         if not pt then return nil end
         local depth = vdESPState.repairDepth and vdESPState.repairDepth() or ghostDepthOffset
@@ -8012,9 +8158,12 @@ local function startGhostRepairThread()
             -- Final rung: exactly on the repair point (the position the game itself repairs from)
             return Vector3.new(pt.Position.X, pt.Position.Y, pt.Position.Z)
         end
-        local below = math.min(depth, ghostDepthOffset)
+        -- BUG-2 (fix): never sink deeper than the server's acceptance radius
+        -- (GENERATOR_DETECTION_RADIUS = 4 studs, 3D - dump 70752).
+        local maxDepth = vdESPState.maxRepairDepth or 3.2
+        local below = math.clamp(math.min(depth, ghostDepthOffset), 0, maxDepth)
         if vdESPState.computeGenUndergroundPoint then
-            local pos = vdESPState.computeGenUndergroundPoint(pt, model, below)
+            local pos = vdESPState.computeGenUndergroundPoint(pt, model, below, nil, maxDepth)
             if pos then return pos end
         end
         return pt.Position - Vector3.new(0, below, 0)
@@ -8159,6 +8308,16 @@ local function startGhostRepairThread()
                         remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, requestId, myChar)
                     end)
 
+                    -- Re-assert the game's repair state protocol: the game's own client clears
+                    -- "isRepairing" on the character-local "CheckInterractable" script
+                    -- (game dump v2.lua:72298 / 72743) and the repair animation - the only
+                    -- progress signal `RepairVFX:FireServer()` (dump 76338) - is only played
+                    -- when that attribute is true when the server's RepairAnim arrives
+                    -- (dump 75276).
+                    if vdESPState.applyGameRepairAttributes then
+                        vdESPState.applyGameRepairAttributes(myChar, requestId, true)
+                    end
+
                     -- Send Great Skill Check Progression Boost (+1% per pulse directly with { player.Name })
                     if remotes.Generator:FindFirstChild("SkillCheckResultEvent") then
                         local sendGenModel = resolveGeneratorInstance(targetPoint, actualGenModel or genModel)
@@ -8180,7 +8339,7 @@ local function startGhostRepairThread()
                     if (progNow or 0) > (lastObservedProg + 0.01) then
                         lastObservedProg = progNow or 0
                         lastProgressTick = tick()
-                    elseif (tick() - lastProgressTick) >= 2.4 then
+                    elseif (tick() - lastProgressTick) >= 1.2 then
                         lastProgressTick = tick()
                         if vdESPState.repairDepthStepShallower and vdESPState.repairDepthStepShallower() then
                             pcall(function()
@@ -8276,10 +8435,12 @@ local ghostEXRetryDepthStep = 0
 -- The server validates the repair against the REAL character position. The game itself only
 -- accepts a repair while the character is within GENERATOR_DETECTION_RADIUS (4 studs, 3D) of
 -- the repair point and force-stops it beyond 5 studs (game dump v2.lua:70752, 70855, 72904).
--- So the EX starts deep (hidden from the Killer) and climbs this ladder whenever the generator
--- stops progressing, ending on the exact repair point position (0.0) which is the position the
--- game's own startRepair uses (game dump v2.lua:73120).
-local EX_DEPTH_LADDER = { 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0 }
+-- BUG-2 (fix): the ladder used to start at 7.0 studs - OUTSIDE that radius - so the first
+-- RepairEvent of every generator was rejected and the character idled under the floor for ~19s
+-- ("stays underground, generator never repaired"). The ladder now starts INSIDE the radius
+-- (3.2 studs below the repair point) and climbs towards the exact repair point (0.0, the
+-- position the game's own startRepair uses - game dump v2.lua:73120) only if needed.
+local EX_DEPTH_LADDER = { 3.2, 2.8, 2.4, 2.0, 1.6, 1.2, 0.8, 0.4, 0.0 }
 local exDepthIdx = 1
 
 -- Thin wrappers over the shared ladder (vdESPState.repairDepth*) so the "Underground Ghost
@@ -8617,8 +8778,13 @@ local function startGhostRepairEXThread()
 
     local function computeTrueUndergroundGenPos(pt, genModel)
         -- Ladder rung drives the real depth below the repair point; rung 1 honours the slider.
+        local maxDepth = vdESPState.maxRepairDepth or 3.2
         local ladderDepth = exCurrentDepth()
-        local sliderDepth = math.clamp(tonumber(ghostEXActiveDepth or ghostDepthOffset) or 7.0, 5.2, 8.2)
+        -- BUG-2 (fix): the slider depth used to be clamped to 5.2-8.2 studs, i.e. ALWAYS
+        -- outside the radius the server accepts (GENERATOR_DETECTION_RADIUS = 4 studs, 3D -
+        -- game dump v2.lua:70752). The repair could therefore never start until the ladder had
+        -- climbed 4 rungs. The depth is now capped at the acceptance radius from the start.
+        local sliderDepth = math.clamp(tonumber(ghostEXActiveDepth or ghostDepthOffset) or maxDepth, 0.4, maxDepth)
         local desiredBelowPt
         local rung = vdESPState.repairDepthIndex or exDepthIdx
         if rung <= 1 then
@@ -8632,10 +8798,10 @@ local function startGhostRepairEXThread()
             -- Small jitter breaks the server's cached position without losing reach
             local jitterSteps = { 0.0, 0.4, -0.4 }
             local jitter = jitterSteps[(ghostEXRetryDepthStep % 3) + 1] or 0.0
-            desiredBelowPt = math.clamp(desiredBelowPt + jitter, 0.6, 8.2)
+            desiredBelowPt = math.clamp(desiredBelowPt + jitter, 0.4, maxDepth)
         end
         if vdESPState.computeGenUndergroundPoint then
-            local pos, fy = vdESPState.computeGenUndergroundPoint(pt, genModel, desiredBelowPt, ghostEXCurrentFloorY)
+            local pos, fy = vdESPState.computeGenUndergroundPoint(pt, genModel, desiredBelowPt, ghostEXCurrentFloorY, maxDepth)
             if fy and not ghostEXCurrentFloorY then
                 ghostEXCurrentFloorY = fy
             end
@@ -9111,6 +9277,7 @@ local function startGhostRepairEXThread()
                 local actualGenModel = beginEXRepairOnSlot(targetPoint, requestId)
 
                 local lastPulseSent = 0
+                local lastReassertTick = 0
                 local lastObservedProg = currentProg or 0
                 local lastProgressTime = tick()
 
@@ -9193,7 +9360,7 @@ local function startGhostRepairEXThread()
                         lastObservedProg = progNow
                         lastProgressTime = tick()
                         repairFailCount = 0
-                    elseif (tick() - lastProgressTime) >= 2.4 then
+                    elseif (tick() - lastProgressTime) >= 1.2 then
                         lastProgressTime = tick()
                         if exStepShallower() then
                             -- The server validates the repair against our REAL character position.
@@ -9220,25 +9387,41 @@ local function startGhostRepairEXThread()
                             if not checkEXActive() or currentGhostEXPoint ~= targetPoint or not targetPoint.Parent then break end
 
                             if repairFailCount >= 2 then
-                                -- Turn off underground teleport & repair for 2 seconds after 2 failed repair attempts, then retry
+                                -- BUG-2 (fix): the depth ladder is EXHAUSTED - the generator did
+                                -- not progress even while the character stood ON the repair
+                                -- point (the game's own repair position, dump 73120). That means
+                                -- this generator is not repairable by us (another survivor owns
+                                -- it / the server refuses it). The old code only reset the depth
+                                -- and kept hammering the SAME generator, so the character stayed
+                                -- buried under that generator forever ("stays underground doing
+                                -- nothing"). The generator is now RELEASED so the EX moves on.
                                 vdESPState.ghostEXPaused = true
                                 ghostEXHoldPos = nil
                                 unlockGhostEXMotion(myChar, myHrp, true, true)
                                 if vdESPState.setMovementBypass then
                                     vdESPState.setMovementBypass(myChar, false)
                                 end
-                                local pauseEnd = tick() + 2.0
+                                pcall(function()
+                                    remotes.Generator.RepairEvent:FireServer(targetPoint, false, nil, requestId, myChar)
+                                end)
+                                if vdESPState.applyGameRepairAttributes then
+                                    vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                                end
+                                clearGhostEXGenMarker()
+                                currentGhostEXPoint = nil
+                                currentGhostEXModel = nil
+                                currentGenSlots = nil
+                                ghostEXActiveDepth = nil
+                                ghostEXRetryDepthStep = 0
+                                repairFailCount = 0
+                                teleportFailCount = 0
+                                exResetDepth()
+                                local pauseEnd = tick() + 1.0
                                 while tick() < pauseEnd and checkEXActive() and not isCharacterHooked(myChar) and not isCharacterKnocked(myChar) and not (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) do
                                     task.wait(0.05)
                                 end
-                                repairFailCount = 0
-                                ghostEXRetryDepthStep = 0
-                                ghostEXActiveDepth = nil
-                                exResetDepth()
                                 vdESPState.ghostEXPaused = false
-                                if not checkEXActive() or currentGhostEXPoint ~= targetPoint or not targetPoint.Parent or isGeneratorCompleted(targetPoint) then
-                                    break
-                                end
+                                break
                             else
                                 -- Rotate to an unoccupied slot on the SAME locked generator model & step depth margin safely
                                 if currentGenSlots and #currentGenSlots > 1 then
@@ -9322,6 +9505,19 @@ local function startGhostRepairEXThread()
                         break
                     end
                     setGhostEXGenMarker(genModel, targetPoint)
+                    -- The game's own client keeps clearing "isRepairing" on the character-local
+                    -- "CheckInterractable" script (stopRepair is invoked from
+                    -- dispatchCascadeRelease / the release path, game dump v2.lua:72298 and
+                    -- 72743). The repair animation - and therefore the only progress signal
+                    -- `RepairVFX:FireServer()` (dump 76338) - is only played when that
+                    -- attribute is true when the server's RepairAnim arrives (dump 75276),
+                    -- so the repair state is re-asserted several times per second.
+                    if (tick() - lastReassertTick) >= 0.05 then
+                        lastReassertTick = tick()
+                        if vdESPState.applyGameRepairAttributes then
+                            vdESPState.applyGameRepairAttributes(myChar, requestId, true)
+                        end
+                    end
                     if (tick() - lastPulseSent) >= ghostRepairPulseInterval then
                         lastPulseSent = tick()
                         pcall(function()
@@ -11362,15 +11558,15 @@ end)
 
 V_ObjectiveSection:Slider({
     Title = "Ghost Depth Offset",
-    Description = "Depth in studs below generator floor (4.5 to 10.0 studs, default 7.0)",
-    Step = 0.5,
+    Description = "Depth in studs below the generator repair point (0.5 to 3.5 studs, default 3.2). Deeper than ~4 studs is outside the radius the server accepts, so the repair would never start.",
+    Step = 0.1,
     Value = {
-        Min = 4.5,
-        Max = 10.0,
-        Default = 7.0,
+        Min = 0.5,
+        Max = 3.5,
+        Default = 3.2,
     },
     Callback = function(v)
-        ghostDepthOffset = tonumber(v) or 7.0
+        ghostDepthOffset = tonumber(v) or 3.2
         if vdESPState then vdESPState.ghostDepthOffset = ghostDepthOffset end
     end
 })
@@ -11392,29 +11588,43 @@ V_ObjectiveSection:Slider({
 -- Registered on vdESPState so the Survivor role auto-apply can switch it back ON
 -- (BUG: the auto-apply used to leave "Auto Return to Surface" untouched, so the
 --  Survivor automation could stay buried underground with no way back to the surface).
-vdESPState.autoReturnSurfaceToggle = V_ObjectiveSection:Toggle({
-    Title = "Auto Return to Surface",
-    Description = "Safely teleports you back to your starting spot once generators are completed or feature is turned off.",
-    Default = true,
-    Callback = function(v)
-        ghostAutoReturn = v
-        if v and vdESPState.autoSurvivorEXEnabled then
-            local role = vdESPState.detectRole and vdESPState.detectRole()
-            if role == "Survivor" then
-                ghostAutoReturn = true
-            end
+--
+-- The Callback reads the STATE FROM THE ELEMENT ITSELF (element.Value) instead of the
+-- callback argument: the vendored windui.lua forwards the switch state in a different
+-- slot than the one the Callback receives (windui.lua:7099-7107 -> 6684-6774), so the
+-- argument can be nil/stale while element.Value is always the state WindUI last wrote.
+do
+    local toggleRef = nil
+    local function onAutoReturnSurfaceToggle(v)
+        local state = toggleRef and toggleRef.Value
+        if state == nil then
+            state = (v == true)
         end
+        ghostAutoReturn = (state == true)
     end
-})
+    toggleRef = V_ObjectiveSection:Toggle({
+        Title = "Auto Return to Surface",
+        Description = "Safely teleports you back to your starting spot once generators are completed or feature is turned off.",
+        Default = true,
+        Callback = onAutoReturnSurfaceToggle
+    })
+    vdESPState.autoReturnSurfaceToggle = toggleRef
+    -- Seed the behaviour: WindUI may fire the Callback once at creation with a stale
+    -- state, so the feature flag is set explicitly here as well.
+    ghostAutoReturn = true
+    if vdESPState.setToggleSafe then
+        vdESPState.setToggleSafe(toggleRef, true)
+    end
+    ghostAutoReturn = true
+end
 
 -- If the Survivor role was already detected before this toggle existed, apply it now
 do
     pcall(function()
         if vdESPState.autoSurvivorEXEnabled and vdESPState.lastAppliedEXRole == "Survivor" then
             local role = vdESPState.detectRole and vdESPState.detectRole()
-            if role == "Survivor" then
-                vdESPState.setToggleSafe(vdESPState.autoReturnSurfaceToggle, true)
-                ghostAutoReturn = true
+            if role == "Survivor" and vdESPState.applyAutoReturnSurface then
+                vdESPState.applyAutoReturnSurface(true)
             end
         end
     end)
@@ -11993,12 +12203,12 @@ pcall(function()
     local cachedCharRef = nil
 
     local function getCachedUndergroundDepth()
-        return math.clamp(math.max(tonumber(ghostDepthOffset) or 7.0, 5.2), 5.2, 10.0)
+        return math.clamp(math.max(7.0, 5.2), 5.2, 10.0)
     end
 
     local function computeGenUndergroundPoint(pt)
         local gm = (getGeneratorModel and getGeneratorModel(pt)) or pt.Parent
-        local pos, floorY = vdESPState.computeGenUndergroundPoint(pt, gm, math.clamp(tonumber(ghostDepthOffset) or 7.0, 5.6, 7.6), cachedGenFloors[pt])
+        local pos, floorY = vdESPState.computeGenUndergroundPoint(pt, gm, math.clamp(7.0, 5.6, 7.6), cachedGenFloors[pt])
         if floorY and not cachedGenFloors[pt] then
             cachedGenFloors[pt] = floorY
         end
@@ -12219,7 +12429,7 @@ pcall(function()
         if not wasRepairing and not recentAnchor and kHrp and kHrp.Parent then
             local kPos = kHrp.Position
             local curKDist = (curPos - kPos).Magnitude
-            local depth = math.clamp(math.max(tonumber(ghostDepthOffset) or 7.0, 6.4), 6.4, 8.8)
+            local depth = math.clamp(math.max(7.0, 6.4), 6.4, 8.8)
             if curKDist <= 26 then
                 local awayXZ = Vector3.new(curPos.X - kPos.X, 0, curPos.Z - kPos.Z)
                 if awayXZ.Magnitude < 0.8 then
@@ -13075,7 +13285,7 @@ pcall(function()
         end
 
         local floorY = (vdESPState.findFloorYBelow and vdESPState.findFloorYBelow(farPos.X, farPos.Y, farPos.Z, nil)) or (farPos.Y - 3.0)
-        local depth = math.clamp(math.max(tonumber(ghostDepthOffset) or 7.0, 5.2), 5.2, 9.5)
+        local depth = math.clamp(math.max(7.0, 5.2), 5.2, 9.5)
         local undergroundFarPos = Vector3.new(farPos.X, floorY - depth, farPos.Z)
 
         fleeKnockTransiting = true
