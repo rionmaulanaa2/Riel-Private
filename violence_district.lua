@@ -52,6 +52,7 @@ local vdESPState = {
     survivorToggle = nil,
     hookToggle = nil,
     ghostRepairEXToggle = nil,
+    autoReturnSurfaceToggle = nil,
     autoRoleESPEnabled = true,
     autoSurvivorEXEnabled = true,
     autoKillerEXEnabled = true,
@@ -772,11 +773,32 @@ vdESPState.detectRole = function()
     return finishRole("Lobby")
 end
 
+-- WindUI Toggle element API (ground truth from windui.lua):
+--   element.Value                   -> current boolean state (plain field; windui.lua:7024, written at 7103)
+--   element:Set(value, isCallback, isAnim)
+--        value      -> the new boolean state (stored into element.Value, windui.lua:7103)
+--        isCallback -> ONLY the exact value `false` suppresses the user Callback (nil / true FIRES it,
+--                      windui.lua:6770 "ax = ax ~= false"); the Callback receives the new state (6774)
+--        isAnim     -> true = snap the switch instantly, false/nil = play the 0.35s tween (windui.lua:6685)
+--   Section:Toggle() RETURNS the element object (windui.lua:11690), so it MUST be captured to be driven.
+--   GOTCHAS:
+--     * element:Set must be called with COLON syntax. `element.Set(true)` passes `true` as `self`,
+--       so the state argument becomes nil -> the switch would be forced OFF.
+--     * A LOCKED element ignores Set() entirely (windui.lua:7100).
+--     * `Default = true` only seeds element.Value; WindUI calls the initial Set() with
+--       isCallback = false (windui.lua:7107) so the user Callback NEVER runs at creation time.
+--     * element.Value = true on its own is NOT enough: it does not update the switch visuals and
+--       does not run the Callback (the feature flags would stay stale).
 vdESPState.setToggleSafe = function(toggleObj, desired)
-    if not toggleObj then return end
-    if toggleObj.Value ~= desired and toggleObj.Set then
-        pcall(function() toggleObj:Set(desired) end)
-    end
+    if not toggleObj then return false end
+    if type(toggleObj.Set) ~= "function" then return false end
+    if toggleObj.Locked then return false end
+    -- Already in the wanted state: skip so we never re-fire a Callback that starts a worker thread.
+    if toggleObj.Value == desired then return true end
+    local ok = pcall(function()
+        toggleObj:Set(desired, true, true)
+    end)
+    return ok
 end
 
 vdESPState.applyRoleESPs = function(role)
@@ -801,7 +823,7 @@ end
 
 vdESPState.applyRoleSurvivorEX = function(role)
     if role == "Survivor" then
-        if not (vdESPState.fleeKnockEXToggle and vdESPState.autoFleeToggle and vdESPState.rescueEXToggle and vdESPState.autoLeverEXToggle and vdESPState.ghostRepairEXToggle) then
+        if not (vdESPState.fleeKnockEXToggle and vdESPState.autoFleeToggle and vdESPState.rescueEXToggle and vdESPState.autoLeverEXToggle and vdESPState.ghostRepairEXToggle and vdESPState.autoReturnSurfaceToggle) then
             return false
         end
         vdESPState.survivorEXApplyToken = (vdESPState.survivorEXApplyToken or 0) + 1
@@ -813,7 +835,9 @@ vdESPState.applyRoleSurvivorEX = function(role)
                 vdESPState.rescueEXToggle,
                 vdESPState.autoLeverEXToggle,
                 vdESPState.autoExitEXToggle,
-                vdESPState.ghostRepairEXToggle
+                vdESPState.ghostRepairEXToggle,
+                -- Safety net: Survivors must always be able to get back to the surface
+                vdESPState.autoReturnSurfaceToggle
             }
             for _, tgl in ipairs(orderedToggles) do
                 if not scriptRunning
@@ -834,6 +858,9 @@ vdESPState.applyRoleSurvivorEX = function(role)
                     return
                 end
                 if tgl then
+                    -- NOTE: `ghostAutoReturn` is declared further down this file, so it is NOT in
+                    -- scope here. The toggle Callback (which runs inside WindUI's Set) is the single
+                    -- source of truth for that flag and it fires on every successful Set().
                     vdESPState.setToggleSafe(tgl, true)
                 end
                 task.wait(0.04)
@@ -848,6 +875,7 @@ vdESPState.applyRoleSurvivorEX = function(role)
         vdESPState.setToggleSafe(vdESPState.rescueEXToggle, false)
         vdESPState.setToggleSafe(vdESPState.autoFleeToggle, false)
         vdESPState.setToggleSafe(vdESPState.fleeKnockEXToggle, false)
+        vdESPState.setToggleSafe(vdESPState.autoReturnSurfaceToggle, false)
         return true
     end
 end
@@ -2308,16 +2336,36 @@ pcall(function()
         return nil
     end
 
+    -- Computes where the character must stand for a generator repair.
+    -- Ground truth (game dump v2.lua):
+    --   * dump 70752  SurvivorConfig.GENERATOR_DETECTION_RADIUS = 4  (3D Magnitude)
+    --   * dump 70855  findNearestPoint() uses (point - HRP).Magnitude  + LOS raycast
+    --   * dump 72904  the game force-stops the repair beyond GENERATOR_DETECTION_RADIUS + 1 (5 studs, 3D)
+    --   * dump 73120  the game's own repair target is CFrame.lookAt(repairPoint.Position, GeneratorBody)
+    --                 -> the character ends up EXACTLY on the tagged "GeneratorPoint"
+    -- The server validates the repair against the REAL character position, so the requested
+    -- depth below the repair point is what decides whether the repair is accepted:
+    --   depth >= 5.6 : "burial" mode (hide under the floor, never deeper than 7.8 studs)
+    --   depth 0.1-5.5: "reach" mode (climb towards the repair point until inside the server radius)
+    --   depth <= 0.5 : occupy the EXACT repair point position (game-equivalent repair position)
     vdESPState.computeGenUndergroundPoint = function(pt, genModel, desiredBelowPt, cachedFloorY)
         if not pt or not pt.Parent then return nil, nil end
+        local depth = tonumber(desiredBelowPt)
+        if not depth then
+            depth = math.clamp(tonumber(vdESPState and vdESPState.ghostDepthOffset) or 7.0, 5.6, 7.6)
+        end
+        depth = math.clamp(depth, 0, 8.2)
+        -- Exactly on the repair point: identical to the position the game itself repairs from
+        if depth <= 0.5 then
+            return Vector3.new(pt.Position.X, pt.Position.Y, pt.Position.Z), cachedFloorY
+        end
         local floorY = cachedFloorY
         if not floorY and vdESPState.findFloorYBelow then
             floorY = vdESPState.findFloorYBelow(pt.Position.X, pt.Position.Y, pt.Position.Z, genModel)
         end
-        local depth = desiredBelowPt or math.clamp(tonumber(vdESPState and vdESPState.ghostDepthOffset) or 7.0, 5.6, 7.6)
         local desiredY = pt.Position.Y - depth
-        -- Only apply floorY burial clamp when floorY is the actual floor under the generator (not a lower basement/void raycast hit)
-        if floorY and floorY <= (pt.Position.Y - 0.5) and floorY >= (pt.Position.Y - 4.6) then
+        -- Burial mode only: keep the character hidden under the generator floor
+        if depth >= 5.6 and floorY and floorY <= (pt.Position.Y - 0.5) and floorY >= (pt.Position.Y - 4.6) then
             local maxSafeBuriedY = floorY - 3.3
             if desiredY > maxSafeBuriedY then
                 desiredY = maxSafeBuriedY
@@ -2329,6 +2377,58 @@ pcall(function()
             desiredY = maxReachMinY
         end
         return Vector3.new(pt.Position.X, desiredY, pt.Position.Z), floorY
+    end
+
+    -- Mirrors the game's own repair state protocol (game dump v2.lua):
+    --   dump 73094  script:SetAttribute("isRepairing", true)
+    --   dump 73129  script:SetAttribute("RepairRequestId", <GUID>)
+    --   dump 73784  the character-local "CheckInterractable" script holds those attributes
+    --   dump 73130  RepairEvent:FireServer(repairPoint, true, nil, requestId, character)
+    -- NOTE: "RepairRequestId" is deliberately NOT written to CheckInterractable, because the
+    -- game's own client cancels the local repair whenever the server echoes a RepairAnim whose
+    -- requestId matches that attribute (dump 73372-73395), which would clear "isRepairing".
+    vdESPState.applyGameRepairAttributes = function(char, requestId, isRepairing)
+        if not char then return end
+        local active = (isRepairing == true)
+        pcall(function()
+            local inter = char:FindFirstChild("CheckInterractable") or char:FindFirstChild("motherscript")
+            if inter then
+                inter:SetAttribute("isRepairing", active)
+            end
+            char:SetAttribute("isRepairing", active)
+            if active and type(requestId) == "string" and requestId ~= "" then
+                char:SetAttribute("RepairRequestId", requestId)
+            elseif not active then
+                char:SetAttribute("RepairRequestId", nil)
+            end
+        end)
+    end
+
+    -- ADAPTIVE REPAIR DEPTH LADDER (studs BELOW the tagged "GeneratorPoint")
+    -- Shared by "Underground Ghost Repair" and "Underground Repair Generator EX".
+    -- The server validates a repair against the REAL character position: the game itself only
+    -- allows a repair to start within GENERATOR_DETECTION_RADIUS (4 studs, 3D) of the repair
+    -- point and force-stops it beyond 5 studs (game dump v2.lua:70752, 70855, 72904), and the
+    -- game's own repair position is exactly the repair point (dump 73120). So both features
+    -- start deep (hidden from the Killer) and climb this ladder whenever the generator stops
+    -- progressing, ending on the exact repair point position which the server must accept.
+    vdESPState.repairDepthLadder = { 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0 }
+    vdESPState.repairDepthIndex = 1
+    vdESPState.repairDepth = function()
+        return vdESPState.repairDepthLadder[math.clamp(vdESPState.repairDepthIndex, 1, #vdESPState.repairDepthLadder)] or 0.0
+    end
+    vdESPState.repairDepthStepShallower = function()
+        if vdESPState.repairDepthIndex < #vdESPState.repairDepthLadder then
+            vdESPState.repairDepthIndex = vdESPState.repairDepthIndex + 1
+            return true
+        end
+        return false
+    end
+    vdESPState.repairDepthReset = function()
+        vdESPState.repairDepthIndex = 1
+    end
+    vdESPState.repairDepthExhausted = function()
+        return vdESPState.repairDepthIndex >= #vdESPState.repairDepthLadder
     end
 
     vdESPState.scoreEscapeRoute = function(myPos, candPos, kPos, minSafeDist)
@@ -6107,6 +6207,25 @@ local function startGhostRepairThread()
     ghostRepairSession = ghostRepairSession + 1
     local thisSession = ghostRepairSession
 
+    -- Position the character relative to the tagged repair point.
+    -- Rung 1 keeps the configured underground depth (hidden from the Killer), every following
+    -- rung climbs towards the repair point because the server validates the repair against the
+    -- REAL character position (game dump v2.lua:70752, 72904, 73120).
+    local function ghostDesiredPos(pt, model)
+        if not pt then return nil end
+        local depth = vdESPState.repairDepth and vdESPState.repairDepth() or ghostDepthOffset
+        if depth <= 0 then
+            -- Final rung: exactly on the repair point (the position the game itself repairs from)
+            return Vector3.new(pt.Position.X, pt.Position.Y, pt.Position.Z)
+        end
+        local below = math.min(depth, ghostDepthOffset)
+        if vdESPState.computeGenUndergroundPoint then
+            local pos = vdESPState.computeGenUndergroundPoint(pt, model, below)
+            if pos then return pos end
+        end
+        return pt.Position - Vector3.new(0, below, 0)
+    end
+
     -- Capture surface original CFrame immediately before going underground
     local initialChar = player.Character
     local initialHrp = initialChar and initialChar:FindFirstChild("HumanoidRootPart")
@@ -6125,7 +6244,7 @@ local function startGhostRepairThread()
                 if hrp and hum and hum.Health > 0 and not isCharacterHooked(c) and not isCharacterKnocked(c) then
                     local pt = currentGhostGenPoint
                     if pt and pt.Parent and pt:IsA("BasePart") then
-                        local desiredPos = pt.Position - Vector3.new(0, ghostDepthOffset, 0)
+                        local desiredPos = ghostDesiredPos(pt, currentGhostGenModel) or (pt.Position - Vector3.new(0, ghostDepthOffset, 0))
                         hrp.CFrame = CFrame.new(desiredPos)
                         hrp.AssemblyLinearVelocity = Vector3.zero
                         hrp.AssemblyAngularVelocity = Vector3.zero
@@ -6177,6 +6296,7 @@ local function startGhostRepairThread()
 
                 currentGhostGenPoint = targetPoint
                 currentGhostGenModel = genModel
+                if vdESPState.repairDepthReset then vdESPState.repairDepthReset() end
 
                 local remotes = getVDRemotes()
                 if not remotes.Generator or not remotes.Generator:FindFirstChild("RepairEvent") then
@@ -6197,8 +6317,9 @@ local function startGhostRepairThread()
                     ghostOriginalCFrame = myHrp.CFrame
                 end
 
-                -- Position character directly under targetPoint (bypasses server X/Z horizontal distance check invisibly)
-                local safeUndergroundCFrame = CFrame.new(targetPoint.Position - Vector3.new(0, ghostDepthOffset, 0))
+                -- Position character under the repair point (bypasses the server's X/Z distance check invisibly)
+                local initDesiredPos = ghostDesiredPos(targetPoint, genModel) or (targetPoint.Position - Vector3.new(0, ghostDepthOffset, 0))
+                local safeUndergroundCFrame = CFrame.new(initDesiredPos)
                 if myHrp then
                     myHrp.CFrame = safeUndergroundCFrame
                     myHrp.AssemblyLinearVelocity = Vector3.zero
@@ -6211,11 +6332,17 @@ local function startGhostRepairThread()
                 lastCapturedGenPoint = targetPoint
                 lastCapturedRepairRequestId = requestId
 
-                -- Begin Repair on server
+                -- Begin Repair on server (mirrors the game's own repair protocol, dump 73130)
                 pcall(function()
                     remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, requestId, myChar)
-                    myChar:SetAttribute("isRepairing", true)
                 end)
+                if vdESPState.applyGameRepairAttributes then
+                    vdESPState.applyGameRepairAttributes(myChar, requestId, true)
+                else
+                    myChar:SetAttribute("isRepairing", true)
+                end
+                local lastObservedProg = currentProg or 0
+                local lastProgressTick = tick()
 
                 local genTimeout = tick() + 75
                 while ghostRepairEnabled and (ghostRepairSession == thisSession) and scriptRunning and tick() < genTimeout do
@@ -6253,9 +6380,38 @@ local function startGhostRepairThread()
                         end)
                     end
 
+                    -- Watchdog: the server validates the repair against our REAL character position.
+                    -- When the generator stops progressing, climb one rung towards the repair point
+                    -- and restart the repair session with a FRESH requestId.
+                    if (progNow or 0) > (lastObservedProg + 0.01) then
+                        lastObservedProg = progNow or 0
+                        lastProgressTick = tick()
+                    elseif (tick() - lastProgressTick) >= 2.4 then
+                        lastProgressTick = tick()
+                        if vdESPState.repairDepthStepShallower and vdESPState.repairDepthStepShallower() then
+                            pcall(function()
+                                remotes.Generator.RepairEvent:FireServer(targetPoint, false, nil, requestId, myChar)
+                            end)
+                            requestId = HttpService:GenerateGUID(false)
+                            lastCapturedRepairRequestId = requestId
+                            local shallowerPos = ghostDesiredPos(targetPoint, genModel)
+                            if myHrp and shallowerPos then
+                                myHrp.CFrame = CFrame.new(shallowerPos)
+                                myHrp.AssemblyLinearVelocity = Vector3.zero
+                                myHrp.AssemblyAngularVelocity = Vector3.zero
+                            end
+                            pcall(function()
+                                remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, requestId, myChar)
+                            end)
+                            if vdESPState.applyGameRepairAttributes then
+                                vdESPState.applyGameRepairAttributes(myChar, requestId, true)
+                            end
+                        end
+                    end
+
                     -- Constantly anchor underground and freeze physics to prevent falling into the void
                     if myHrp then
-                        local desiredPos = targetPoint.Position - Vector3.new(0, ghostDepthOffset, 0)
+                        local desiredPos = ghostDesiredPos(targetPoint, genModel) or (targetPoint.Position - Vector3.new(0, ghostDepthOffset, 0))
                         myHrp.CFrame = CFrame.new(desiredPos)
                         myHrp.AssemblyLinearVelocity = Vector3.zero
                         myHrp.AssemblyAngularVelocity = Vector3.zero
@@ -6321,6 +6477,47 @@ local ghostEXActiveDepth = nil
 local ghostEXTransiting = false
 local ghostEXCurrentFloorY = nil
 local ghostEXRetryDepthStep = 0
+
+-- ADAPTIVE REPAIR DEPTH LADDER (studs BELOW the tagged "GeneratorPoint")
+-- The server validates the repair against the REAL character position. The game itself only
+-- accepts a repair while the character is within GENERATOR_DETECTION_RADIUS (4 studs, 3D) of
+-- the repair point and force-stops it beyond 5 studs (game dump v2.lua:70752, 70855, 72904).
+-- So the EX starts deep (hidden from the Killer) and climbs this ladder whenever the generator
+-- stops progressing, ending on the exact repair point position (0.0) which is the position the
+-- game's own startRepair uses (game dump v2.lua:73120).
+local EX_DEPTH_LADDER = { 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0 }
+local exDepthIdx = 1
+
+-- Thin wrappers over the shared ladder (vdESPState.repairDepth*) so the "Underground Ghost
+-- Repair" and the "Underground Repair Generator EX" stay in sync with each other.
+local function exCurrentDepth()
+    if vdESPState.repairDepth then return vdESPState.repairDepth() end
+    return EX_DEPTH_LADDER[math.clamp(exDepthIdx, 1, #EX_DEPTH_LADDER)] or 0.0
+end
+
+-- Steps one rung SHALLOWER (closer to the repair point). Returns false when exhausted.
+local function exStepShallower()
+    if vdESPState.repairDepthStepShallower then
+        return vdESPState.repairDepthStepShallower()
+    end
+    if exDepthIdx < #EX_DEPTH_LADDER then
+        exDepthIdx = exDepthIdx + 1
+        return true
+    end
+    return false
+end
+
+local function exResetDepth()
+    if vdESPState.repairDepthReset then
+        vdESPState.repairDepthReset()
+    end
+    exDepthIdx = 1
+end
+
+local function exDepthExhausted()
+    if vdESPState.repairDepthExhausted then return vdESPState.repairDepthExhausted() end
+    return exDepthIdx >= #EX_DEPTH_LADDER
+end
 
 local function clearGhostEXGenMarker()
     if ghostEXHighlight then
@@ -6625,9 +6822,24 @@ local function startGhostRepairEXThread()
     end
 
     local function computeTrueUndergroundGenPos(pt, genModel)
+        -- Ladder rung drives the real depth below the repair point; rung 1 honours the slider.
+        local ladderDepth = exCurrentDepth()
         local sliderDepth = math.clamp(tonumber(ghostEXActiveDepth or ghostDepthOffset) or 7.0, 5.2, 8.2)
-        local depthSteps = { math.clamp(sliderDepth, 5.6, 7.6), 6.4, 5.8 }
-        local desiredBelowPt = depthSteps[(ghostEXRetryDepthStep % 3) + 1] or 7.0
+        local desiredBelowPt
+        local rung = vdESPState.repairDepthIndex or exDepthIdx
+        if rung <= 1 then
+            -- First rung: keep the user's configured underground depth (hidden from the Killer)
+            desiredBelowPt = sliderDepth
+        elseif ladderDepth <= 0 then
+            -- Final rung: stand exactly on the repair point (game-equivalent repair position)
+            desiredBelowPt = 0
+        else
+            desiredBelowPt = math.min(ladderDepth, sliderDepth)
+            -- Small jitter breaks the server's cached position without losing reach
+            local jitterSteps = { 0.0, 0.4, -0.4 }
+            local jitter = jitterSteps[(ghostEXRetryDepthStep % 3) + 1] or 0.0
+            desiredBelowPt = math.clamp(desiredBelowPt + jitter, 0.6, 8.2)
+        end
         if vdESPState.computeGenUndergroundPoint then
             local pos, fy = vdESPState.computeGenUndergroundPoint(pt, genModel, desiredBelowPt, ghostEXCurrentFloorY)
             if fy and not ghostEXCurrentFloorY then
@@ -6635,7 +6847,7 @@ local function startGhostRepairEXThread()
             end
             return pos
         end
-        return Vector3.new(pt.Position.X, pt.Position.Y - math.clamp(desiredBelowPt, 5.6, 7.6), pt.Position.Z)
+        return Vector3.new(pt.Position.X, pt.Position.Y - desiredBelowPt, pt.Position.Z)
     end
 
     local function enforceEXUndergroundPos(maxDistTolerance)
@@ -6821,6 +7033,7 @@ local function startGhostRepairEXThread()
                     ghostEXOriginalCFrame = nil
                     ghostEXHoldPos = nil
                     ghostEXActiveDepth = nil
+                    exResetDepth()
                     ghostEXCurrentFloorY = nil
                     ghostEXRetryDepthStep = 0
                     repairFailCount = 0
@@ -6874,6 +7087,7 @@ local function startGhostRepairEXThread()
                 -- Pick nearest unfinished generator only when not already locked onto one
                 if not currentGhostEXPoint or not currentGhostEXPoint.Parent or isGeneratorCompleted(currentGhostEXPoint) then
                     ghostEXActiveDepth = nil
+                    exResetDepth()
                     ghostEXCurrentFloorY = nil
                     ghostEXRetryDepthStep = 0
                     repairFailCount = 0
@@ -7062,8 +7276,13 @@ local function startGhostRepairEXThread()
 
                     pcall(function()
                         remotes.Generator.RepairEvent:FireServer(pt, true, nil, curReqId, myChar)
-                        myChar:SetAttribute("isRepairing", true)
                     end)
+                    -- Mirror the game's own repair state protocol (dump 73094 / 73129)
+                    if vdESPState.applyGameRepairAttributes then
+                        vdESPState.applyGameRepairAttributes(myChar, curReqId, true)
+                    else
+                        myChar:SetAttribute("isRepairing", true)
+                    end
                     return actualModel
                 end
 
@@ -7113,7 +7332,11 @@ local function startGhostRepairEXThread()
                             if myHrp then CollectionService:RemoveTag(myHrp, "doing action") end
                             CollectionService:RemoveTag(myChar, "doing action")
                         end)
-                        myChar:SetAttribute("isRepairing", false)
+                        if vdESPState.applyGameRepairAttributes then
+                            vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                        else
+                            myChar:SetAttribute("isRepairing", false)
+                        end
                         clearGhostEXGenMarker()
                         currentGhostEXPoint = nil
                         currentGhostEXModel = nil
@@ -7149,7 +7372,11 @@ local function startGhostRepairEXThread()
                         pcall(function()
                             remotes.Generator.RepairEvent:FireServer(targetPoint, false, nil, requestId, myChar)
                         end)
-                        myChar:SetAttribute("isRepairing", false)
+                        if vdESPState.applyGameRepairAttributes then
+                            vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                        else
+                            myChar:SetAttribute("isRepairing", false)
+                        end
                         clearGhostEXGenMarker()
                         currentGhostEXPoint = nil
                         currentGhostEXModel = nil
@@ -7157,6 +7384,7 @@ local function startGhostRepairEXThread()
                         ghostEXHoldPos = nil
                         ghostEXRepairRequestId = nil
                         ghostEXActiveDepth = nil
+                        exResetDepth()
                         ghostEXCurrentFloorY = nil
                         ghostEXRetryDepthStep = 0
                         repairFailCount = 0
@@ -7166,59 +7394,78 @@ local function startGhostRepairEXThread()
                         break
                     end
 
-                    -- Watchdog & 2-Fail -> 2s Cooldown Pause System
+                    -- Watchdog: ADAPTIVE DEPTH LADDER -> 2-Fail -> 2s Cooldown Pause System
                     if progNow > (lastObservedProg + 0.01) then
                         lastObservedProg = progNow
                         lastProgressTime = tick()
                         repairFailCount = 0
-                    elseif (tick() - lastProgressTime) >= 4.8 then
-                        repairFailCount = repairFailCount + 1
-                        pcall(function()
-                            remotes.Generator.RepairEvent:FireServer(targetPoint, false, nil, requestId, myChar)
-                        end)
-                        myChar:SetAttribute("isRepairing", false)
-                        task.wait(0.05)
-                        if not checkEXActive() or currentGhostEXPoint ~= targetPoint or not targetPoint.Parent then break end
-
-                        if repairFailCount >= 2 then
-                            -- Turn off underground teleport & repair for 2 seconds after 2 failed repair attempts, then retry
-                            vdESPState.ghostEXPaused = true
-                            ghostEXHoldPos = nil
-                            unlockGhostEXMotion(myChar, myHrp, true, true)
-                            if vdESPState.setMovementBypass then
-                                vdESPState.setMovementBypass(myChar, false)
-                            end
-                            local pauseEnd = tick() + 2.0
-                            while tick() < pauseEnd and checkEXActive() and not isCharacterHooked(myChar) and not isCharacterKnocked(myChar) and not (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) do
-                                task.wait(0.05)
-                            end
-                            repairFailCount = 0
-                            ghostEXRetryDepthStep = 0
-                            ghostEXActiveDepth = nil
-                            vdESPState.ghostEXPaused = false
-                            if not checkEXActive() or currentGhostEXPoint ~= targetPoint or not targetPoint.Parent or isGeneratorCompleted(targetPoint) then
-                                break
+                    elseif (tick() - lastProgressTime) >= 2.4 then
+                        lastProgressTime = tick()
+                        if exStepShallower() then
+                            -- The server validates the repair against our REAL character position.
+                            -- Step one rung SHALLOWER (closer to the repair point) and re-request
+                            -- the repair with a FRESH requestId instead of idling underground with
+                            -- no progress. The shared settle block below moves the character to
+                            -- the new depth and starts a brand new repair session.
+                            ghostEXActiveDepth = exCurrentDepth()
+                            pcall(function()
+                                remotes.Generator.RepairEvent:FireServer(targetPoint, false, nil, requestId, myChar)
+                            end)
+                            if vdESPState.applyGameRepairAttributes then
+                                vdESPState.applyGameRepairAttributes(myChar, nil, false)
                             end
                         else
-                            -- Rotate to an unoccupied slot on the SAME locked generator model & step depth margin safely
-                            if currentGenSlots and #currentGenSlots > 1 then
-                                local chosenSlot = nil
-                                for offset = 1, #currentGenSlots do
-                                    local tryIdx = ((currentSlotIdx - 1 + offset) % #currentGenSlots) + 1
-                                    local candSlot = currentGenSlots[tryIdx]
-                                    if candSlot and candSlot.Parent and not isGenSlotBusy(candSlot, myChar) then
-                                        currentSlotIdx = tryIdx
-                                        chosenSlot = candSlot
-                                        break
+                            repairFailCount = repairFailCount + 1
+                            pcall(function()
+                                remotes.Generator.RepairEvent:FireServer(targetPoint, false, nil, requestId, myChar)
+                            end)
+                            if vdESPState.applyGameRepairAttributes then
+                                vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                            end
+                            task.wait(0.05)
+                            if not checkEXActive() or currentGhostEXPoint ~= targetPoint or not targetPoint.Parent then break end
+
+                            if repairFailCount >= 2 then
+                                -- Turn off underground teleport & repair for 2 seconds after 2 failed repair attempts, then retry
+                                vdESPState.ghostEXPaused = true
+                                ghostEXHoldPos = nil
+                                unlockGhostEXMotion(myChar, myHrp, true, true)
+                                if vdESPState.setMovementBypass then
+                                    vdESPState.setMovementBypass(myChar, false)
+                                end
+                                local pauseEnd = tick() + 2.0
+                                while tick() < pauseEnd and checkEXActive() and not isCharacterHooked(myChar) and not isCharacterKnocked(myChar) and not (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) do
+                                    task.wait(0.05)
+                                end
+                                repairFailCount = 0
+                                ghostEXRetryDepthStep = 0
+                                ghostEXActiveDepth = nil
+                                exResetDepth()
+                                vdESPState.ghostEXPaused = false
+                                if not checkEXActive() or currentGhostEXPoint ~= targetPoint or not targetPoint.Parent or isGeneratorCompleted(targetPoint) then
+                                    break
+                                end
+                            else
+                                -- Rotate to an unoccupied slot on the SAME locked generator model & step depth margin safely
+                                if currentGenSlots and #currentGenSlots > 1 then
+                                    local chosenSlot = nil
+                                    for offset = 1, #currentGenSlots do
+                                        local tryIdx = ((currentSlotIdx - 1 + offset) % #currentGenSlots) + 1
+                                        local candSlot = currentGenSlots[tryIdx]
+                                        if candSlot and candSlot.Parent and not isGenSlotBusy(candSlot, myChar) then
+                                            currentSlotIdx = tryIdx
+                                            chosenSlot = candSlot
+                                            break
+                                        end
                                     end
-                                end
-                                if not chosenSlot then
-                                    currentSlotIdx = (currentSlotIdx % #currentGenSlots) + 1
-                                    chosenSlot = currentGenSlots[currentSlotIdx]
-                                end
-                                if chosenSlot and chosenSlot.Parent then
-                                    targetPoint = chosenSlot
-                                    currentGhostEXPoint = chosenSlot
+                                    if not chosenSlot then
+                                        currentSlotIdx = (currentSlotIdx % #currentGenSlots) + 1
+                                        chosenSlot = currentGenSlots[currentSlotIdx]
+                                    end
+                                    if chosenSlot and chosenSlot.Parent then
+                                        targetPoint = chosenSlot
+                                        currentGhostEXPoint = chosenSlot
+                                    end
                                 end
                             end
                             ghostEXRetryDepthStep = (ghostEXRetryDepthStep + 1) % 3
@@ -7257,7 +7504,11 @@ local function startGhostRepairEXThread()
                             if myHrp then CollectionService:RemoveTag(myHrp, "doing action") end
                             CollectionService:RemoveTag(myChar, "doing action")
                         end)
-                        myChar:SetAttribute("isRepairing", false)
+                        if vdESPState.applyGameRepairAttributes then
+                            vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                        else
+                            myChar:SetAttribute("isRepairing", false)
+                        end
                         clearGhostEXGenMarker()
                         currentGhostEXPoint = nil
                         currentGhostEXModel = nil
@@ -7281,8 +7532,13 @@ local function startGhostRepairEXThread()
                         lastPulseSent = tick()
                         pcall(function()
                             remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, requestId, myChar)
-                            myChar:SetAttribute("isRepairing", true)
                         end)
+                        -- Re-assert the game's repair state protocol on every pulse
+                        if vdESPState.applyGameRepairAttributes then
+                            vdESPState.applyGameRepairAttributes(myChar, requestId, true)
+                        else
+                            myChar:SetAttribute("isRepairing", true)
+                        end
                         if remotes.Generator:FindFirstChild("SkillCheckResultEvent") then
                             local sendGenModel = resolveGeneratorInstance(targetPoint, actualGenModel or genModel)
                             pcall(function()
@@ -7304,8 +7560,12 @@ local function startGhostRepairEXThread()
                 if currentGhostEXPoint == targetPoint then
                     pcall(function()
                         remotes.Generator.RepairEvent:FireServer(targetPoint, false, nil, requestId, myChar)
-                        myChar:SetAttribute("isRepairing", false)
                     end)
+                    if vdESPState.applyGameRepairAttributes then
+                        vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                    else
+                        myChar:SetAttribute("isRepairing", false)
+                    end
                 end
             end)
 
@@ -9335,14 +9595,36 @@ V_ObjectiveSection:Slider({
     end
 })
 
-V_ObjectiveSection:Toggle({
+-- Registered on vdESPState so the Survivor role auto-apply can switch it back ON
+-- (BUG: the auto-apply used to leave "Auto Return to Surface" untouched, so the
+--  Survivor automation could stay buried underground with no way back to the surface).
+vdESPState.autoReturnSurfaceToggle = V_ObjectiveSection:Toggle({
     Title = "Auto Return to Surface",
     Description = "Safely teleports you back to your starting spot once generators are completed or feature is turned off.",
     Default = true,
     Callback = function(v)
         ghostAutoReturn = v
+        if v and vdESPState.autoSurvivorEXEnabled then
+            local role = vdESPState.detectRole and vdESPState.detectRole()
+            if role == "Survivor" then
+                ghostAutoReturn = true
+            end
+        end
     end
 })
+
+-- If the Survivor role was already detected before this toggle existed, apply it now
+do
+    pcall(function()
+        if vdESPState.autoSurvivorEXEnabled and vdESPState.lastAppliedEXRole == "Survivor" then
+            local role = vdESPState.detectRole and vdESPState.detectRole()
+            if role == "Survivor" then
+                vdESPState.setToggleSafe(vdESPState.autoReturnSurfaceToggle, true)
+                ghostAutoReturn = true
+            end
+        end
+    end)
+end
 
 
 -- ============================================================
