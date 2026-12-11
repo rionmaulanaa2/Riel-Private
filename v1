@@ -1,10 +1,10 @@
 -- ============================================================
 -- RIEL PRIVATE: OFFICIALLY RESTORED WINDUI ARCHITECTURE (MONTH 10)
--- Version: 1.47
+-- Version: 1.48
 -- 100% Pure Lua 5.1 & Delta Executor Android Compatibility
 -- ============================================================
 
-local RIEL_VERSION = "1.47"
+local RIEL_VERSION = "1.48"
 
 print("==================================================")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Initializing Script on Delta Executor...")
@@ -2570,15 +2570,19 @@ vdESPState.detectRole = function()
     return finishRole("Lobby")
 end
 
--- WindUI Toggle element API (ground truth from windui.lua, AFTER the v1.47 library fix):
+-- WindUI Toggle element API (ground truth from windui.lua, AFTER the v1.48 library fix):
 --   element.Value  -> current boolean state (plain field; windui.lua:7024, written at 7103)
 --   element:Set(value, isCallback, isAnim) -> windui.lua:7099-7113
---        ai.Set(an,ao,ap,aq) forwards `am:Set(an,an,ap ~= false,aq)` to the switch widget:
---        the widget reads its STATE from the 2nd forwarded slot (`aw`) and fires the user
---        Callback - with that same state - unless the 3rd slot is exactly `false`
---        (`ax = ax ~= false`, windui.lua:6770, callback payload at 6774).
---        (Before the fix the arguments were forwarded into the wrong slots, so EVERY switch
---         rendered OFF and its Callback never ran - neither at creation nor on a click.)
+--        ai.Set(an,ao,ap,aq) forwards `am:Set(an,an,ao ~= false,ap)` to the switch widget:
+--        the widget reads its STATE from the 2nd forwarded slot (`aw`), fires the user
+--        Callback - with that same state - unless the forwarded fire-flag is exactly `false`
+--        (`ax = ax ~= false`, windui.lua:6770, callback payload at 6774) and skips the
+--        tween when the forwarded skip-anim slot (`ay`) is truthy (windui.lua:6685).
+--        (v1.47 fixed the STATE slot but bound the fire-flag to the 3rd argument, which
+--         silently broke EVERY USER CLICK: the widget's own click handler calls
+--         `ai:Set(not ai.Value, nil, ah.Window.NewElements)` -> the fire-flag became false
+--         -> the user Callback never ran -> the switch flipped visually while the feature
+--         flag stayed stale. v1.48 forwards state/isCallback/isAnim correctly.)
 --   Section:Toggle() RETURNS the element object (windui.lua:11690), so it MUST be captured
 --   to be driven at all.
 --   GOTCHAS:
@@ -2586,7 +2590,7 @@ end
 --       `self`, so the state argument becomes nil -> the switch would be forced OFF.
 --     * A LOCKED element ignores Set() entirely (windui.lua:7100).
 --     * The Callback does NOT run at creation time (the initial Set() passes isCallback=false,
---       windui.lua:7107), so every feature flag must be seeded explicitly.
+--       windui.lua:7115), so every feature flag must be seeded explicitly.
 --     * element.Value = true on its own is NOT enough: it does not update the switch visuals
 --       and does not run the Callback (the feature flags would stay stale).
 --   => `element.Value` is ALSO not a reliable "already applied" marker: it is only seeded from
@@ -2652,6 +2656,8 @@ vdESPState.applyRoleSurvivorEX = function(role)
         end
         -- The "Auto Return to Surface" behaviour is switched on explicitly (not only through
         -- the widget), so the Survivor automation can never stay buried without a way back.
+        -- NOTE (v1.48): applyAutoReturnSurface() respects an explicit user choice, so it
+        -- never force-flips the user's switch.
         if vdESPState.applyAutoReturnSurface then
             vdESPState.applyAutoReturnSurface(true)
         end
@@ -2664,9 +2670,10 @@ vdESPState.applyRoleSurvivorEX = function(role)
                 vdESPState.rescueEXToggle,
                 vdESPState.autoLeverEXToggle,
                 vdESPState.autoExitEXToggle,
-                vdESPState.ghostRepairEXToggle,
-                -- Safety net: Survivors must always be able to get back to the surface
-                vdESPState.autoReturnSurfaceToggle
+                vdESPState.ghostRepairEXToggle
+                -- NOTE (v1.48): "Auto Return to Surface" is NOT in this list.
+                -- It is driven by applyAutoReturnSurface() only, because a blind
+                -- Set(true) here would override an explicit user choice (switch OFF).
             }
             for _, tgl in ipairs(orderedToggles) do
                 if not scriptRunning
@@ -4315,10 +4322,28 @@ pcall(function()
     end
 
     -- Keeps the "Auto Return to Surface" behaviour and its UI toggle in sync.
-    -- Used by the Survivor role auto-apply (BUG: the auto-apply never switched it back on).
+    -- Used by the Survivor role auto-apply.
+    --
+    -- BUG (v1.48): the auto-apply used to FORCE the switch ON, which silently
+    -- overrode an explicit user choice (the user switched "Auto Return to Surface"
+    -- OFF by hand and the next automatic Survivor apply flipped it back ON).
+    -- The rule is now: an EXPLICIT user choice always wins, the auto-apply only
+    -- fills in the default (ON) when the user never touched the switch.
     vdESPState.applyAutoReturnSurface = function(desired)
         local want = (desired ~= false)
-        vdESPState.setToggleSafe(vdESPState.autoReturnSurfaceToggle, want)
+        local tgl = vdESPState.autoReturnSurfaceToggle
+        if vdESPState.autoReturnSurfaceUserChoice ~= nil then
+            -- The user made an explicit choice -> never fight it.
+            want = (vdESPState.autoReturnSurfaceUserChoice == true)
+        elseif tgl and tgl.Value ~= nil then
+            -- No explicit choice yet -> keep whatever the switch currently shows
+            -- (its Default is true, so this is ON unless the user changed it).
+            want = (tgl.Value == true)
+        end
+        -- Mark the state we are about to push so the toggle Callback can tell an
+        -- automatic push apart from a real user click.
+        vdESPState._autoReturnPushedState = want
+        vdESPState.setToggleSafe(tgl, want)
         ghostAutoReturn = want
         return want
     end
@@ -8034,6 +8059,13 @@ local function stopGhostRepair()
             remotes.Generator.RepairEvent:FireServer(currentGhostGenPoint, false, nil, HttpService:GenerateGUID(false), player.Character)
         end
     end)
+    -- Release the self-driven repair animation + the "doing action" marker.
+    if vdESPState.stopVDRepairAnimation then
+        pcall(function() vdESPState.stopVDRepairAnimation() end)
+    end
+    if vdESPState.setVDDoingActionTag then
+        pcall(function() vdESPState.setVDDoingActionTag(false) end)
+    end
     pcall(function()
         if ghostAutoReturn and ghostOriginalCFrame then
             local myChar = player.Character
@@ -8267,8 +8299,17 @@ local function startGhostRepairThread()
                 else
                     myChar:SetAttribute("isRepairing", true)
                 end
+                -- Play the repair animation ourselves + mark the "doing action" state, so the
+                -- server receives the same progress signal the game sends (RepairVFX).
+                if vdESPState.startVDRepairAnimation then
+                    pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                end
+                if vdESPState.setVDDoingActionTag then
+                    pcall(function() vdESPState.setVDDoingActionTag(true) end)
+                end
                 local lastObservedProg = currentProg or 0
                 local lastProgressTick = tick()
+                local lastVFXHeartbeat = 0
 
                 local genTimeout = tick() + 75
                 while ghostRepairEnabled and (ghostRepairSession == thisSession) and scriptRunning and tick() < genTimeout do
@@ -8281,6 +8322,12 @@ local function startGhostRepairThread()
                         end)
                         currentGhostGenPoint = nil
                         currentGhostGenModel = nil
+                        if vdESPState.stopVDRepairAnimation then
+                            pcall(function() vdESPState.stopVDRepairAnimation() end)
+                        end
+                        if vdESPState.setVDDoingActionTag then
+                            pcall(function() vdESPState.setVDDoingActionTag(false) end)
+                        end
                         WindUI:Notify({ Title = "👻 Ghost Repair", Content = "⚡ " .. genName .. " Fixed 100%! Next...", Duration = 2 })
                         task.wait(0.4)
                         break
@@ -8290,6 +8337,21 @@ local function startGhostRepairThread()
                     pcall(function()
                         remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, requestId, myChar)
                     end)
+
+                    -- PROGRESS HEARTBEAT (game dump v2.lua:76336-76339): the repair animation's
+                    -- "spark" marker fires `RepairVFX:FireServer()` and THAT is what the server
+                    -- turns into generator progress. Mirror it here as well.
+                    if (tick() - (lastVFXHeartbeat or 0)) >= 0.5 then
+                        lastVFXHeartbeat = tick()
+                        if remotes.Generator:FindFirstChild("RepairVFX") then
+                            pcall(function()
+                                remotes.Generator.RepairVFX:FireServer()
+                            end)
+                        end
+                    end
+                    if vdESPState.startVDRepairAnimation then
+                        pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                    end
 
                     -- Re-assert the game's repair state protocol: the game's own client clears
                     -- "isRepairing" on the character-local "CheckInterractable" script
@@ -8413,6 +8475,149 @@ local ghostEXActiveDepth = nil
 local ghostEXTransiting = false
 local ghostEXCurrentFloorY = nil
 local ghostEXRetryDepthStep = 0
+local ghostEXRepairTrack = nil
+local ghostEXRepairTrackConn = nil
+local ghostEXVFXHeartbeat = 0
+local ghostEXLastVFXFire = 0
+
+-- THE GAME'S OWN REPAIR ANIMATIONS (game dump v2.lua:73729-73734)
+-- The server broadcasts "RepairAnim" with the animation NAME ("GeneratorPointN") and the
+-- animation ID; the client plays it and the "spark" marker of that animation fires
+-- `RepairVFX:FireServer()` (dump 76336-76339). That fire is the ONLY thing that reports
+-- the repair work to the server - the server turns it into generator progress.
+-- BUG-3 (v1.48): while the character was buried underground the server never delivered a
+-- usable RepairAnim to us, so the animation never played, the "spark" marker never fired,
+-- no RepairVFX was sent and the generator stayed at 0% - the character just sat under the
+-- floor doing nothing. The EX now plays the repair animation ITSELF (same animation id the
+-- game uses) and fires the very same RepairVFX heartbeat, so the progress signal reaches
+-- the server no matter where the character is standing.
+local EX_REPAIR_ANIM_IDS = {
+    ["GeneratorPoint1"] = "rbxassetid://83160743983246",
+    ["GeneratorPoint2"] = "rbxassetid://92960319113695",
+    ["GeneratorPoint3"] = "rbxassetid://136553272065734",
+    ["GeneratorPoint4"] = "rbxassetid://101968088258360"
+}
+
+-- Resolves the repair animation id of a repair point ("GeneratorPointN").
+local function exRepairAnimIdFor(pt)
+    if not pt then return nil end
+    local name = pt.Name or ""
+    if EX_REPAIR_ANIM_IDS[name] then
+        return EX_REPAIR_ANIM_IDS[name], name
+    end
+    -- Fallback: match by the trailing index (the slots are named GeneratorPoint1..4).
+    local idx = tonumber(string.match(name, "(%d+)$"))
+    if idx then
+        local key = "GeneratorPoint" .. tostring(idx)
+        if EX_REPAIR_ANIM_IDS[key] then
+            return EX_REPAIR_ANIM_IDS[key], key
+        end
+    end
+    return nil, name
+end
+
+-- TRUE while a repair animation with the given id is already playing on the character
+-- (the game's own controller plays it when the server delivers RepairAnim).
+local function exRepairAnimAlreadyPlaying(animId)
+    if not animId then return false end
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return false end
+    local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+    if not ok or not tracks then return false end
+    for _, tr in ipairs(tracks) do
+        local anim = tr.Animation
+        if anim and anim.AnimationId == animId and tr.IsPlaying then
+            return true
+        end
+    end
+    return false
+end
+
+-- Plays the repair animation ourselves and mirrors the game's "spark" -> RepairVFX chain.
+local function exStartRepairAnimation(pt)
+    local animId = exRepairAnimIdFor(pt)
+    if not animId then return false end
+    if exRepairAnimAlreadyPlaying(animId) then return true end
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if not animator then
+        pcall(function()
+            animator = Instance.new("Animator")
+            animator.Parent = hum
+        end)
+    end
+    if not animator then return false end
+    pcall(function()
+        if ghostEXRepairTrack then
+            ghostEXRepairTrack:Stop()
+            ghostEXRepairTrack = nil
+        end
+        if ghostEXRepairTrackConn then
+            pcall(function() ghostEXRepairTrackConn:Disconnect() end)
+            ghostEXRepairTrackConn = nil
+        end
+        local anim = Instance.new("Animation")
+        anim.AnimationId = animId
+        local track = animator:LoadAnimation(anim)
+        anim:Destroy()
+        track.Looped = true
+        track.Priority = Enum.AnimationPriority.Action2
+        track:Play(0.2)
+        ghostEXRepairTrack = track
+        -- The game's own spark marker (dump 76336-76339): the server turns this fire into
+        -- generator progress. Roblox raises an error for a missing marker, so it is guarded.
+        pcall(function()
+            ghostEXRepairTrackConn = track:GetMarkerReachedSignal("spark"):Connect(function()
+                local remotes = getVDRemotes()
+                if remotes.Generator and remotes.Generator:FindFirstChild("RepairVFX") then
+                    pcall(function() remotes.Generator.RepairVFX:FireServer() end)
+                end
+            end)
+        end)
+    end)
+    return true
+end
+
+local function exStopRepairAnimation()
+    pcall(function()
+        if ghostEXRepairTrackConn then
+            ghostEXRepairTrackConn:Disconnect()
+            ghostEXRepairTrackConn = nil
+        end
+    end)
+    pcall(function()
+        if ghostEXRepairTrack then
+            ghostEXRepairTrack:Stop()
+            ghostEXRepairTrack = nil
+        end
+    end)
+end
+
+-- The "doing action" tag is what the game puts on the HumanoidRootPart while a survivor
+-- repairs (reference: "doing action" - added while repairing/healing/skillcheck fail).
+-- The EX used to REMOVE it right before firing the RepairEvent, so the server never saw
+-- the "I am repairing" marker.
+local function exSetDoingActionTag(active)
+    pcall(function()
+        local myChar = player.Character
+        if not myChar then return end
+        local myHrp = myChar:FindFirstChild("HumanoidRootPart")
+        if not CollectionService then return end
+        if active then
+            if myHrp then pcall(function() CollectionService:AddTag(myHrp, "doing action") end) end
+        else
+            if myHrp then pcall(function() CollectionService:RemoveTag(myHrp, "doing action") end) end
+        end
+    end)
+end
+
+-- Shared with the non-EX "Underground Ghost Repair" so both repair paths emit the very
+-- same progress signal the game emits (repair animation + "spark" -> RepairVFX).
+vdESPState.startVDRepairAnimation = function(pt) return exStartRepairAnimation(pt) end
+vdESPState.stopVDRepairAnimation = function() exStopRepairAnimation() end
+vdESPState.setVDDoingActionTag = function(active) exSetDoingActionTag(active) end
 
 -- ADAPTIVE REPAIR DEPTH LADDER (studs BELOW the tagged "GeneratorPoint")
 -- The server validates the repair against the REAL character position. The game itself only
@@ -8696,6 +8901,9 @@ stopGhostRepairEX = function()
         end
     end)
     clearGhostEXGenMarker()
+    -- Stop the self-driven repair animation and clear the "doing action" marker again.
+    pcall(function() exStopRepairAnimation() end)
+    pcall(function() exSetDoingActionTag(false) end)
     pcall(function()
         local myChar = player.Character
         local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
@@ -8751,6 +8959,89 @@ local function startGhostRepairEXThread()
             return false
         end
         return ghostRepairEXEnabled and (ghostRepairEXSession == thisSession) and scriptRunning
+    end
+
+    -- PROTOCOL-FAITHFUL REPAIR BURST (game dump v2.lua:73091-73131)
+    -- The game's own startRepair does exactly this:
+    --   script.isRepairing = true / script.RepairRequestId = <GUID>
+    --   humanoidRootPart.Anchored = true
+    --   HRP tweened onto the repair point (CFrame.lookAt(repairPoint, generatorBody))
+    --   RepairEvent:FireServer(repairPoint, true, nil, requestId, character)
+    --   -> the server answers with RepairAnim -> the client plays the repair animation
+    --      -> the "spark" marker fires RepairVFX -> the server adds generator progress.
+    -- The EX buries the character, which means the server may refuse the session (the
+    -- character is not really standing on the repair point). This burst reproduces the
+    -- game's own repair EXACTLY for a short moment, so the generator really gets repaired
+    -- instead of the character staying buried under it forever.
+    local function exRepairBurst(myChar, myHrp, pt, remotes, timeoutSec)
+        if not myChar or not myHrp or not pt or not pt.Parent then return false end
+        if not remotes or not remotes.Generator or not remotes.Generator:FindFirstChild("RepairEvent") then
+            return false
+        end
+        local deadline = tick() + (tonumber(timeoutSec) or 6.0)
+        local reqId = HttpService:GenerateGUID(false)
+        ghostEXRepairRequestId = reqId
+        -- Stand exactly ON the repair point and anchor like the game does.
+        pcall(function()
+            myHrp.CFrame = CFrame.new(pt.Position)
+            myHrp.AssemblyLinearVelocity = Vector3.zero
+            myHrp.AssemblyAngularVelocity = Vector3.zero
+            myHrp.Anchored = true
+        end)
+        ghostEXHoldPos = pt.Position
+        pcall(function()
+            remotes.Generator.RepairEvent:FireServer(pt, true, nil, reqId, myChar)
+        end)
+        if vdESPState.applyGameRepairAttributes then
+            vdESPState.applyGameRepairAttributes(myChar, reqId, true)
+        else
+            pcall(function() myChar:SetAttribute("isRepairing", true) end)
+        end
+        exSetDoingActionTag(true)
+        exStartRepairAnimation(pt)
+        local lastProg = -1
+        local progressed = false
+        while tick() < deadline do
+            if not checkEXActive() or not pt.Parent then break end
+            if isCharacterHooked(myChar) or isCharacterKnocked(myChar)
+                or (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) then
+                break
+            end
+            pcall(function()
+                myHrp.CFrame = CFrame.new(pt.Position)
+                myHrp.Anchored = true
+            end)
+            local done, prog = isGeneratorCompleted(pt)
+            prog = tonumber(prog) or 0
+            if prog > lastProg + 0.01 then
+                lastProg = prog
+                progressed = true
+            end
+            if done then
+                -- The generator reached 100% -> the burst is finished.
+                pcall(function()
+                    remotes.Generator.RepairEvent:FireServer(pt, false, nil, reqId, myChar)
+                end)
+                if vdESPState.applyGameRepairAttributes then
+                    vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                end
+                break
+            end
+            pcall(function()
+                if remotes.Generator:FindFirstChild("RepairVFX") then
+                    remotes.Generator.RepairVFX:FireServer()
+                end
+            end)
+            task.wait(0.1)
+        end
+        pcall(function()
+            if myHrp then
+                myHrp.Anchored = false
+            end
+        end)
+        exStopRepairAnimation()
+        exSetDoingActionTag(false)
+        return progressed
     end
 
     local initialChar = player.Character
@@ -9208,10 +9499,10 @@ local function startGhostRepairEXThread()
                 end
 
                 local function beginEXRepairOnSlot(pt, curReqId)
-                    if CollectionService then
-                        if myHrp then pcall(function() CollectionService:RemoveTag(myHrp, "doing action") end) end
-                        if myChar then pcall(function() CollectionService:RemoveTag(myChar, "doing action") end) end
-                    end
+                    -- The game marks the HumanoidRootPart with "doing action" while a
+                    -- survivor repairs. The EX used to strip that tag right before the
+                    -- RepairEvent, so the server never saw the "repairing" marker.
+                    exSetDoingActionTag(true)
                     local actualModel = resolveGeneratorInstance(pt, genModel)
                     lastCapturedGenModel = actualModel
                     lastCapturedGenPoint = pt
@@ -9226,6 +9517,10 @@ local function startGhostRepairEXThread()
                     else
                         myChar:SetAttribute("isRepairing", true)
                     end
+                    -- Play the repair animation ourselves and mirror the game's
+                    -- "spark" -> RepairVFX chain (dump 76336-76339): that fire is the
+                    -- progress signal the server turns into generator progress.
+                    exStartRepairAnimation(pt)
                     return actualModel
                 end
 
@@ -9370,14 +9665,41 @@ local function startGhostRepairEXThread()
                             if not checkEXActive() or currentGhostEXPoint ~= targetPoint or not targetPoint.Parent then break end
 
                             if repairFailCount >= 2 then
-                                -- BUG-2 (fix): the depth ladder is EXHAUSTED - the generator did
+                                -- BUG-3 (v1.48): the depth ladder is EXHAUSTED - the generator did
                                 -- not progress even while the character stood ON the repair
-                                -- point (the game's own repair position, dump 73120). That means
-                                -- this generator is not repairable by us (another survivor owns
-                                -- it / the server refuses it). The old code only reset the depth
-                                -- and kept hammering the SAME generator, so the character stayed
-                                -- buried under that generator forever ("stays underground doing
-                                -- nothing"). The generator is now RELEASED so the EX moves on.
+                                -- point (the game's own repair position, dump 73120).
+                                -- Before releasing the generator, the EX now runs ONE
+                                -- protocol-faithful repair burst (the game's own startRepair
+                                -- recipe: anchored on the repair point + repair animation +
+                                -- RepairVFX heartbeat). Without it the EX simply released the
+                                -- generator, re-buried itself and repeated forever, so the
+                                -- player was left with an unrepaired generator and a character
+                                -- stuck under the floor ("stays underground doing nothing").
+                                local burstOk = false
+                                if vdESPState.exSurfaceBurstEnabled ~= false then
+                                    vdESPState.ghostEXPaused = true
+                                    burstOk = exRepairBurst(myChar, myHrp, targetPoint, remotes,
+                                        tonumber(vdESPState.exSurfaceBurstSeconds) or 25)
+                                    vdESPState.ghostEXPaused = false
+                                end
+                                if burstOk then
+                                    -- The generator was repaired (or is being repaired) from the
+                                    -- surface: release the slot and let the EX pick the next one.
+                                    lastObservedProg = 100
+                                    lastProgressTime = tick()
+                                    repairFailCount = 0
+                                    clearGhostEXGenMarker()
+                                    currentGhostEXPoint = nil
+                                    currentGhostEXModel = nil
+                                    currentGenSlots = nil
+                                    ghostEXActiveDepth = nil
+                                    ghostEXRepairRequestId = nil
+                                    ghostEXHoldPos = nil
+                                    exResetDepth()
+                                    task.wait(0.1)
+                                    break
+                                end
+                                -- Nothing worked -> release the generator so the EX moves on.
                                 vdESPState.ghostEXPaused = true
                                 ghostEXHoldPos = nil
                                 unlockGhostEXMotion(myChar, myHrp, true, true)
@@ -9512,6 +9834,22 @@ local function startGhostRepairEXThread()
                         else
                             myChar:SetAttribute("isRepairing", true)
                         end
+                        -- Make sure the repair animation is running (the game's controller
+                        -- only plays it when the server delivers a matching RepairAnim).
+                        exStartRepairAnimation(targetPoint)
+                        -- PROGRESS HEARTBEAT (game dump v2.lua:76336-76339)
+                        -- The repair animation's "spark" marker fires `RepairVFX:FireServer()`.
+                        -- That fire is what the server converts into generator progress, so it
+                        -- is mirrored here as well - the animation marker is not guaranteed to
+                        -- fire while the character is standing at an unusual depth.
+                        if (tick() - ghostEXLastVFXFire) >= 0.5 then
+                            ghostEXLastVFXFire = tick()
+                            if remotes.Generator:FindFirstChild("RepairVFX") then
+                                pcall(function()
+                                    remotes.Generator.RepairVFX:FireServer()
+                                end)
+                            end
+                        end
                         if remotes.Generator:FindFirstChild("SkillCheckResultEvent") then
                             local sendGenModel = resolveGeneratorInstance(targetPoint, actualGenModel or genModel)
                             pcall(function()
@@ -9540,6 +9878,10 @@ local function startGhostRepairEXThread()
                         myChar:SetAttribute("isRepairing", false)
                     end
                 end
+                -- Release the self-driven repair animation + the "doing action" marker
+                -- whenever the repair of this generator ends.
+                pcall(function() exStopRepairAnimation() end)
+                pcall(function() exSetDoingActionTag(false) end)
             end)
 
             if not iterOk then
@@ -9577,6 +9919,25 @@ vdESPState.ghostRepairEXToggle = V_SurvivorEXSection:Toggle({
         end
     end
 })
+
+-- SAFETY NET FOR THE UNDERGROUND REPAIR (v1.48)
+-- The server validates a repair against the REAL character position. If it refuses the
+-- buried position, the EX would release the generator, bury itself again and repeat
+-- forever - the player would sit under the floor while the generator never got fixed.
+-- With this switch ON the EX performs ONE short, game-faithful repair burst (stand on
+-- the repair point, anchored, repair animation + RepairVFX heartbeat) before it gives
+-- up on that generator, so the generator really gets repaired.
+vdESPState.exSurfaceBurstToggle = V_SurvivorEXSection:Toggle({
+    Title = "EX Surface Repair Fallback",
+    Description = "If the server rejects the buried repair, finish the generator once from the repair point (game-style) instead of staying underground",
+    Default = true,
+    Callback = function(v)
+        vdESPState.exSurfaceBurstEnabled = (v == true)
+    end
+})
+-- WindUI never runs the Callback at creation -> seed the flag explicitly.
+vdESPState.exSurfaceBurstEnabled = true
+vdESPState.exSurfaceBurstSeconds = 25
 end)
 
 -- ============================================================
@@ -11572,18 +11933,33 @@ V_ObjectiveSection:Slider({
 -- (BUG: the auto-apply used to leave "Auto Return to Surface" untouched, so the
 --  Survivor automation could stay buried underground with no way back to the surface).
 --
--- The Callback reads the STATE FROM THE ELEMENT ITSELF (element.Value) instead of the
--- callback argument: the vendored windui.lua forwards the switch state in a different
--- slot than the one the Callback receives (windui.lua:7099-7107 -> 6684-6774), so the
--- argument can be nil/stale while element.Value is always the state WindUI last wrote.
+-- The Callback receives the NEW switch state as its argument (the vendored windui.lua
+-- fires the user Callback with the state it just wrote, windui.lua:6770-6774).
+-- `toggleRef.Value` is only used as a fallback for API variants that pass no payload.
+--
+-- BUG (v1.48): the vendored windui.lua bound the "fire the Callback" flag to the WRONG
+-- argument slot, so a USER CLICK never ran this Callback - the switch visually flipped
+-- while `ghostAutoReturn` stayed stale (the feature "did not turn on"). That library bug
+-- is fixed in windui.lua (ai.Set now forwards state/isCallback/isAnim correctly).
 do
     local toggleRef = nil
     local function onAutoReturnSurfaceToggle(v)
-        local state = toggleRef and toggleRef.Value
-        if state == nil then
-            state = (v == true)
+        local state = v
+        if state == nil and toggleRef then
+            state = toggleRef.Value
         end
-        ghostAutoReturn = (state == true)
+        state = (state == true)
+        -- Tell an automatic push apart from a real user click:
+        --   * our own push  -> vdESPState._autoReturnPushedState == state
+        --   * user click    -> anything else -> remember it as an explicit choice so the
+        --                       automatic Survivor apply never overrides it.
+        if vdESPState._autoReturnPushedState ~= nil
+            and vdESPState._autoReturnPushedState == state then
+            vdESPState._autoReturnPushedState = nil
+        else
+            vdESPState.autoReturnSurfaceUserChoice = state
+        end
+        ghostAutoReturn = state
     end
     toggleRef = V_ObjectiveSection:Toggle({
         Title = "Auto Return to Surface",
@@ -11592,11 +11968,14 @@ do
         Callback = onAutoReturnSurfaceToggle
     })
     vdESPState.autoReturnSurfaceToggle = toggleRef
-    -- Seed the behaviour: WindUI may fire the Callback once at creation with a stale
-    -- state, so the feature flag is set explicitly here as well.
+    -- Seed the behaviour: WindUI never runs the Callback at creation (the initial Set()
+    -- passes isCallback=false), so the feature flag is set explicitly here as well.
     ghostAutoReturn = true
+    vdESPState.autoReturnSurfaceUserChoice = nil
     if vdESPState.setToggleSafe then
+        vdESPState._autoReturnPushedState = true
         vdESPState.setToggleSafe(toggleRef, true)
+        vdESPState._autoReturnPushedState = nil
     end
     ghostAutoReturn = true
 end

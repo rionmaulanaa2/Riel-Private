@@ -7098,15 +7098,23 @@ al.Position=UDim2.new(1,0,ah.Window.NewElements and 0 or 0.5,0)
 
 function ai.Set(an,ao,ap,aq)
 if aj then
--- The switch widget reads its STATE from the 2nd forwarded slot (`aw`) and fires the user
--- Callback - with that same state - unless the 3rd slot is exactly `false`
--- (windui.lua:6684, 6770-6774). The old forwarding `am:Set(ao,ap,aq or false)` put the
--- DOCUMENTED arguments (value, isCallback, isAnim) into the wrong slots, so every switch
--- rendered OFF and its Callback NEVER ran (creation: ai:Set(ak,false,...) and click:
--- ai:Set(not ai.Value,nil,...) -> state = false/nil, fire flag = false).
--- => forward the VALUE into the STATE slot and the "fire the Callback" flag into the FIRE
---    slot so the widget behaves like the documented Set(value, isCallback, isAnim).
-am:Set(an,an,ap~=false,aq)
+-- GROUND TRUTH (vendored/mangled WindUI build):
+--   ai.Set(value, isCallback, isAnim)   <- the documented public API
+--   am.Set(av, aw, ax, ay)               <- the switch widget (windui.lua:6684)
+--     * aw  = the switch STATE (drives the visuals AND is the Callback payload, 6774)
+--     * ax  = "fire the user Callback" flag (6770: ax = ax ~= false)
+--     * ay  = "skip the animation" flag (6685: if not ay -> tween, else instant)
+-- The mangled forwarding `am:Set(ao,ap,aq or false)` shifted every argument by one
+-- slot, so the STATE landed in the wrong slot (every switch rendered OFF) and the
+-- Callback never fired.
+-- The v1.47 patch fixed the STATE but bound the fire-flag to the 3rd slot, which
+-- SILENTLY BROKE EVERY USER CLICK: the widget's own click handler calls
+-- `ai:Set(not ai.Value, nil, ah.Window.NewElements)` -> fire-flag = (nil ~= false)
+-- would be true, but the patched build computed it from the 3rd slot
+-- (NewElements == false -> false) -> the user Callback NEVER ran on a click
+-- (the switch visually flipped while the feature flag stayed stale).
+-- => forward: state = 1st arg, fire-flag = 2nd arg (isCallback), skip-anim = 3rd (isAnim)
+am:Set(an,an,ao~=false,ap)
 ak=an
 ai.Value=an
 end
