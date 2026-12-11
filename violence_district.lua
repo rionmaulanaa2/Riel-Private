@@ -2386,7 +2386,7 @@ pcall(function()
                 end
             else
                 local stillNeeded = noClipEnabled
-                    or (ghostRepairEXEnabled and not vdESPState.ghostEXPaused)
+                    or (ghostRepairEXEnabled and not vdESPState.ghostEXPaused and not vdESPState.ghostEXSurfaceMode)
                     or (vdESPState.rescueEXEnabled and not vdESPState.rescueEXPaused)
                     or ((vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and not vdESPState.autoLeverEXPaused and (vdESPState.autoLeverEXHoldPos ~= nil or vdESPState.autoLeverEXWantsPriority))
                     or (vdESPState.autoFleeHoldPos ~= nil)
@@ -6199,6 +6199,35 @@ V_ObjectiveSection:Toggle({
                         lastCapturedGenPoint = targetPoint
                         lastCapturedRepairRequestId = guid
                         remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, guid, myChar)
+                        -- Mirror the game's own repair state protocol (game dump v2.lua:
+                        -- 73094 / 73129): the character-local "CheckInterractable" script
+                        -- carries "isRepairing" + "RepairRequestId". The game only plays the
+                        -- repair animation when the requestId echoed by the server matches
+                        -- the stored one (dump 75274-75276) - and that animation is the ONLY
+                        -- progress signal (`RepairVFX:FireServer()` on its "spark" marker,
+                        -- dump 76336-76339). Without it the session is accepted but the
+                        -- generator never moves.
+                        if vdESPState.applyGameRepairAttributes then
+                            vdESPState.applyGameRepairAttributes(myChar, guid, true)
+                        else
+                            pcall(function() myChar:SetAttribute("isRepairing", true) end)
+                        end
+                        if vdESPState.startVDRepairAnimation then
+                            pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                        end
+                        if vdESPState.setVDDoingActionTag then
+                            pcall(function() vdESPState.setVDDoingActionTag(true) end)
+                        end
+                        -- Stand exactly ON the repair point (the game's own repair position,
+                        -- game dump v2.lua:73120) - the server only accepts a repair while
+                        -- the character is within GENERATOR_DETECTION_RADIUS (4 studs).
+                        pcall(function()
+                            if (myHrp.Position - targetPoint.Position).Magnitude > 1.0 then
+                                myHrp.CFrame = CFrame.new(targetPoint.Position)
+                            end
+                            myHrp.AssemblyLinearVelocity = Vector3.zero
+                            myHrp.AssemblyAngularVelocity = Vector3.zero
+                        end)
 
                         local repairTimeout = tick() + 60
                         while checkRepairActive() and currentRepairPoint == targetPoint and tick() < repairTimeout do
@@ -6238,9 +6267,49 @@ V_ObjectiveSection:Toggle({
                                 break
                             end
 
-                            -- Keep repair pulse active
+                            -- Keep repair pulse active + emit the game's progress signals.
                             remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, guid, myChar)
+                            if vdESPState.applyGameRepairAttributes then
+                                vdESPState.applyGameRepairAttributes(myChar, guid, true)
+                            end
+                            if vdESPState.startVDRepairAnimation then
+                                pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                            end
+                            -- Progress heartbeat: the repair animation's "spark" marker fires
+                            -- `RepairVFX:FireServer()` (dump 76336-76339) - that fire is what
+                            -- the server converts into generator progress.
+                            if remotes.Generator:FindFirstChild("RepairVFX") then
+                                pcall(function() remotes.Generator.RepairVFX:FireServer() end)
+                            end
+                            -- Great skillcheck bonus (+1% progression) - the same payload the
+                            -- game sends when a skillcheck is passed with a Great result.
+                            if remotes.Generator:FindFirstChild("SkillCheckResultEvent") then
+                                local sendGenModel = resolveGeneratorInstance(targetPoint, actualGenModel)
+                                pcall(function()
+                                    remotes.Generator.SkillCheckResultEvent:FireServer(
+                                        "success",
+                                        1,
+                                        sendGenModel,
+                                        targetPoint,
+                                        guid,
+                                        { myChar.Name }
+                                    )
+                                end)
+                            end
                             task.wait(0.8)
+                        end
+
+                        -- Always release the repair state (every exit path ends here).
+                        if vdESPState.applyGameRepairAttributes then
+                            vdESPState.applyGameRepairAttributes(myChar, nil, false)
+                        else
+                            pcall(function() myChar:SetAttribute("isRepairing", false) end)
+                        end
+                        if vdESPState.stopVDRepairAnimation then
+                            pcall(function() vdESPState.stopVDRepairAnimation() end)
+                        end
+                        if vdESPState.setVDDoingActionTag then
+                            pcall(function() vdESPState.setVDDoingActionTag(false) end)
                         end
 
                         if not checkRepairActive() and currentRepairPoint == targetPoint then
@@ -6695,6 +6764,22 @@ local ghostEXRepairTrackConn = nil
 local ghostEXRepairAnim = nil
 local ghostEXVFXHeartbeat = 0
 local ghostEXLastVFXFire = 0
+-- SURFACE REPAIR MODE (v1.49)
+-- The generator can only be repaired while the character stands on/next to the repair
+-- point - the server validates the repair against the REAL character position and the
+-- game's own controller force-stops the repair once the character drifts more than
+-- GENERATOR_DETECTION_RADIUS + 1 studs away (game dump v2.lua:70752, 72904).
+-- The EX used to BURY the character under the generator FIRST and only then try to
+-- repair, so the session was rejected every time and the character stayed under the
+-- floor while the generator never moved ("it only goes underground and never fixes").
+-- v1.49 therefore repairs from the SURFACE whenever the Killer is far away and only
+-- dives underground when the Killer actually approaches.
+local ghostEXSurfaceMode = false
+local ghostEXSurfacePos = nil
+-- Mirror of the flag above for the shared helper blocks (the movement bypass must be
+-- switched OFF while the character repairs in the open, otherwise the server would not
+-- track the character at the repair point and the repair would be rejected).
+vdESPState.ghostEXSurfaceMode = false
 
 -- THE GAME'S OWN REPAIR ANIMATIONS (game dump v2.lua:73729-73734)
 -- The server broadcasts "RepairAnim" with the animation NAME ("GeneratorPointN") and the
@@ -6732,25 +6817,21 @@ local function exRepairAnimIdFor(pt)
     return nil, name
 end
 
--- TRUE while a repair animation with the given id is already playing on the character
--- (the game's own controller plays it when the server delivers RepairAnim).
+-- TRUE while OUR OWN looping repair track for the given animation id is running.
+--
+-- BUG (v1.49): this used to also match the GAME's own track for the same animation id.
+-- The game's repair animations are loaded WITHOUT `Looped = true` (game dump v2.lua:
+-- 74126-74135), so the game's track produces exactly ONE "spark" marker -> ONE
+-- `RepairVFX:FireServer()` (dump 76336-76339) and then stops. Because the game's
+-- non-looped track matched, our LOOPING track was never created - the progress signal
+-- died after the first spark and the generator stayed at 0% while the character sat
+-- under the floor ("stays underground, generator never repaired").
+-- Only OUR OWN track counts now: it is the one that keeps producing sparks.
 local function exRepairAnimAlreadyPlaying(animId)
     if not animId then return false end
-    -- Our own (looping) track first.
     if ghostEXRepairTrack and ghostEXRepairTrack.IsPlaying then
         local ownAnim = ghostEXRepairTrack.Animation
         if ownAnim and ownAnim.AnimationId == animId then
-            return true
-        end
-    end
-    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-    local animator = hum and hum:FindFirstChildOfClass("Animator")
-    if not animator then return false end
-    local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
-    if not ok or not tracks then return false end
-    for _, tr in ipairs(tracks) do
-        local anim = tr.Animation
-        if anim and anim.AnimationId == animId and tr.IsPlaying then
             return true
         end
     end
@@ -6761,15 +6842,9 @@ end
 local function exStartRepairAnimation(pt, force)
     local animId = exRepairAnimIdFor(pt)
     if not animId then return false end
-    -- `force = true` starts OUR OWN looping track even when the game's own track for the
-    -- same animation id is currently playing.
-    -- BUG (v1.49): the game's repair animations are loaded WITHOUT `Looped = true`
-    -- (game dump v2.lua:74126-74135), so the game's track produces exactly ONE "spark"
-    -- marker -> ONE `RepairVFX:FireServer()` (dump 76336-76339) and then stops. Because
-    -- `exRepairAnimAlreadyPlaying()` matched the game's non-looped track (same
-    -- AnimationId), our LOOPING track was never created - the progress signal died after
-    -- the first spark and the generator stayed at 0% while the character sat under the
-    -- floor ("stays underground, generator never repaired").
+    -- Our own looping track is already running for this repair point -> KEEP it. The track
+    -- must never be restarted, otherwise the "spark" marker (which fires at a fixed moment
+    -- inside the animation) would never be reached and the progress signal would die.
     if not force and exRepairAnimAlreadyPlaying(animId) then return true end
     local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
@@ -6900,6 +6975,23 @@ end
 local function exDepthExhausted()
     if vdESPState.repairDepthExhausted then return vdESPState.repairDepthExhausted() end
     return exDepthIdx >= #EX_DEPTH_LADDER
+end
+
+-- Distance between the Killer and a world position (math.huge when no Killer is alive).
+-- Used by the surface repair to decide when it is safe to repair in the open.
+local function exKillerDistanceTo(worldPos)
+    if not worldPos then return math.huge end
+    local killer = getKiller and getKiller()
+    local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
+    if not kHrp then return math.huge end
+    return (kHrp.Position - worldPos).Magnitude
+end
+
+-- The world position the EX has to stand on to repair a generator (game dump v2.lua:73120
+-- tweens the HumanoidRootPart exactly ONTO the repair point).
+local function exSurfaceRepairPos(pt)
+    if not pt then return nil end
+    return Vector3.new(pt.Position.X, pt.Position.Y, pt.Position.Z)
 end
 
 local function clearGhostEXGenMarker()
@@ -7125,6 +7217,11 @@ end
 stopGhostRepairEX = function()
     vdESPState.ghostEXPaused = false
     ghostEXTransiting = false
+    -- Leave the surface repair mode (v1.49) - otherwise the position lock would keep
+    -- holding the character on the repair point after the EX was stopped.
+    ghostEXSurfaceMode = false
+    ghostEXSurfacePos = nil
+    vdESPState.ghostEXSurfaceMode = false
     if ghostEXSteppedConn then
         pcall(function() ghostEXSteppedConn:Disconnect() end)
         ghostEXSteppedConn = nil
@@ -7199,6 +7296,37 @@ local function startGhostRepairEXThread()
             return false
         end
         return ghostRepairEXEnabled and (ghostRepairEXSession == thisSession) and scriptRunning
+    end
+
+    -- Shared by the surface repair and the underground lock: TRUE when another Survivor
+    -- feature (Auto Flee / Rescue EX / Auto Lever EX / Auto Exit EX) currently owns the
+    -- character's position - the repair must not fight it.
+    local function isYieldingHoldOnly()
+        if not vdESPState then return false end
+        return (vdESPState.fleeKnockEXEnabled and vdESPState.fleeKnockEXBlocking)
+            or (vdESPState.autoFleeEnabled and (vdESPState.autoFleeBlocking or vdESPState.autoFleeHoldPos ~= nil))
+            or (vdESPState.rescueEXEnabled and (vdESPState.rescueEXWantsPriority or (not vdESPState.rescueEXPaused and vdESPState.rescueEXHoldPos ~= nil)))
+            or ((vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and (vdESPState.autoLeverEXWantsPriority or (not vdESPState.autoLeverEXPaused and vdESPState.autoLeverEXHoldPos ~= nil)))
+    end
+
+    local function isBlockedByStandaloneAutoFlee(pt, myHrpRef, extraMargin)
+        if isYieldingHoldOnly() then return true end
+        if not vdESPState then return false end
+        if vdESPState.autoFleeEnabled and vdESPState.autoFleePauseUntil and tick() < vdESPState.autoFleePauseUntil then
+            return true
+        end
+        local safeDist = (tonumber(vdESPState.autoFleeDistance) or 100) + (extraMargin or 0)
+        local killer = getKiller and getKiller()
+        local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
+        if kHrp then
+            if pt and pt.Parent and (kHrp.Position - pt.Position).Magnitude <= safeDist then
+                return true
+            end
+            if myHrpRef and myHrpRef.Parent and (kHrp.Position - myHrpRef.Position).Magnitude <= (tonumber(vdESPState.autoFleeDistance) or 100) then
+                return true
+            end
+        end
+        return false
     end
 
     -- PROTOCOL-FAITHFUL REPAIR BURST (game dump v2.lua:73091-73131)
@@ -7284,6 +7412,238 @@ local function startGhostRepairEXThread()
         return progressed
     end
 
+    -- SURFACE REPAIR (v1.49) - the actual fix for "it only goes underground and never
+    -- repairs the generator".
+    --
+    -- Ground truth (VIOLENCE_DISTRICT_REFERENCE.md + game dump v2.lua):
+    --   * `RepairEvent:FireServer(genPoint, true, nil, requestId, char)` starts a repair.
+    --   * The server validates the repair against the REAL character position; the game's
+    --     own controller force-stops it when the character drifts more than
+    --     GENERATOR_DETECTION_RADIUS + 1 studs away (dump 70752 / 72904).
+    --   * The game's own repair position IS the repair point (dump 73120).
+    --   * The repair animation's "spark" marker fires `RepairVFX:FireServer()` (dump 76338)
+    --     and THAT is what the server turns into generator progress.
+    --
+    -- The old EX buried the character UNDER the generator first and only then tried to
+    -- repair, so the repair session was rejected every single time - the player saw the
+    -- character disappear under the floor while the generator stayed at 0%.
+    --
+    -- v1.49 behaviour: while the Killer is FAR away the EX repairs the generator in the
+    -- open, exactly like a normal player (anchored on the repair point, game-faithful
+    -- attributes, repair animation + RepairVFX heartbeat + Great skillcheck bonus).
+    -- The moment the Killer comes closer than the configured distance the repair is
+    -- released and the EX dives underground again.
+    --
+    -- Returns: "done" (generator completed), "interrupted" (Killer close / external
+    -- interrupt -> the caller falls back to the underground path) or "failed".
+    local function exRunSurfaceRepair(myChar, myHrp, pt, genModel, remotes, killDist)
+        if not myChar or not myHrp or not pt or not pt.Parent then return "failed" end
+        if not remotes or not remotes.Generator or not remotes.Generator:FindFirstChild("RepairEvent") then
+            return "failed"
+        end
+        killDist = tonumber(killDist) or 60
+        if exKillerDistanceTo(pt.Position) <= killDist then
+            return "interrupted"
+        end
+
+        -- 1) Stand ON the repair point (the game's own repair position).
+        local surfPos = exSurfaceRepairPos(pt)
+        if not surfPos then return "failed" end
+        ghostEXSurfaceMode = true
+        ghostEXSurfacePos = surfPos
+        ghostEXHoldPos = surfPos
+        vdESPState.ghostEXSurfaceMode = true
+        local arrived = true
+        if vdESPState.microTransitTo then
+            arrived = vdESPState.microTransitTo(myChar, myHrp, surfPos, function()
+                return checkEXActive()
+                    and pt.Parent
+                    and not isCharacterHooked(myChar)
+                    and not isCharacterKnocked(myChar)
+                    and not (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar))
+            end, false, 4.0)
+        end
+        if not arrived or (myHrp.Position - surfPos).Magnitude > 4.0 then
+            -- Direct placement fallback (short distances always succeed).
+            pcall(function()
+                myHrp.CFrame = CFrame.new(surfPos)
+                myHrp.AssemblyLinearVelocity = Vector3.zero
+                myHrp.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+
+        -- 2) Start the repair session exactly like the game does.
+        local reqId = HttpService:GenerateGUID(false)
+        ghostEXRepairRequestId = reqId
+        -- The movement bypass (noclip attributes) must be OFF while the character repairs
+        -- in the open - the server has to track the character at the repair point, otherwise
+        -- the repair session is rejected because the character is not really there.
+        if vdESPState.setMovementBypass then
+            pcall(function() vdESPState.setMovementBypass(myChar, false) end)
+        end
+        -- Full collision restore: the character must look and behave like a normal survivor
+        -- while it repairs in the open (the Killer has to be able to reach it).
+        pcall(function()
+            for _, part in ipairs(myChar:GetDescendants()) do
+                if part:IsA("BasePart") and not part.CanCollide then
+                    part.CanCollide = true
+                end
+            end
+        end)
+        pcall(function()
+            myHrp.CFrame = CFrame.new(surfPos)
+            myHrp.AssemblyLinearVelocity = Vector3.zero
+            myHrp.AssemblyAngularVelocity = Vector3.zero
+            myHrp.Anchored = true
+        end)
+        exSetDoingActionTag(true)
+        if vdESPState.applyGameRepairAttributes then
+            vdESPState.applyGameRepairAttributes(myChar, reqId, true)
+        else
+            pcall(function() myChar:SetAttribute("isRepairing", true) end)
+        end
+        pcall(function()
+            remotes.Generator.RepairEvent:FireServer(pt, true, nil, reqId, myChar)
+        end)
+        exStartRepairAnimation(pt)
+
+        -- 3) Keep the session alive until the generator is done (or we must run).
+        local result = "failed"
+        local deadline = tick() + (tonumber(vdESPState.exSurfaceRepairSeconds) or 150)
+        local lastReassert = 0
+        local lastPulse = 0
+        local lastVFX = 0
+        -- Progress watchdog: if the generator does not move at all for a while the server
+        -- clearly refuses the session - bail out instead of standing there forever.
+        local stallLimit = tonumber(vdESPState.exSurfaceStallSeconds) or 14
+        local lastProg = tonumber(select(2, isGeneratorCompleted(pt))) or 0
+        local lastProgTime = tick()
+        while checkEXActive() and pt.Parent and tick() < deadline do
+            if isCharacterHooked(myChar) or isCharacterKnocked(myChar)
+                or (vdESPState.isLocalCaptured and vdESPState.isLocalCaptured(myChar)) then
+                result = "interrupted"
+                break
+            end
+            if vdESPState.ghostEXPaused then
+                result = "interrupted"
+                break
+            end
+            -- The Killer came close -> release the repair and hide underground again.
+            if exKillerDistanceTo(pt.Position) <= killDist then
+                result = "interrupted"
+                break
+            end
+            -- Another Survivor feature is ACTIVELY driving the character right now
+            -- (Auto Flee / Rescue EX / Auto Lever EX own the position) -> release the
+            -- repair and let that feature run.
+            if isYieldingHoldOnly() then
+                result = "interrupted"
+                break
+            end
+
+            -- Hold the repair position (the game's own controller anchors the HRP too).
+            pcall(function()
+                if (myHrp.Position - surfPos).Magnitude > 0.35 then
+                    myHrp.CFrame = CFrame.new(surfPos)
+                end
+                myHrp.AssemblyLinearVelocity = Vector3.zero
+                myHrp.AssemblyAngularVelocity = Vector3.zero
+                if not myHrp.Anchored then myHrp.Anchored = true end
+            end)
+
+            local done, progNow = isGeneratorCompleted(pt)
+            if done then
+                result = "done"
+                break
+            end
+            progNow = tonumber(progNow) or 0
+            if progNow > lastProg + 0.01 then
+                lastProg = progNow
+                lastProgTime = tick()
+            elseif (tick() - lastProgTime) >= stallLimit then
+                -- The server is not converting our repair into progress -> give this
+                -- generator up and let the underground ladder / fallback handle it.
+                result = "failed"
+                break
+            end
+
+            -- The game's own client keeps clearing "isRepairing" on the character-local
+            -- "CheckInterractable" script, so the repair state is re-asserted constantly
+            -- (game dump v2.lua:72298 / 72743 -> 75276).
+            if (tick() - lastReassert) >= 0.05 then
+                lastReassert = tick()
+                if vdESPState.applyGameRepairAttributes then
+                    vdESPState.applyGameRepairAttributes(myChar, reqId, true)
+                else
+                    pcall(function() myChar:SetAttribute("isRepairing", true) end)
+                end
+            end
+
+            if (tick() - lastPulse) >= ghostRepairPulseInterval then
+                lastPulse = tick()
+                -- Keep the repair session alive on the server.
+                pcall(function()
+                    remotes.Generator.RepairEvent:FireServer(pt, true, nil, reqId, myChar)
+                end)
+                if vdESPState.applyGameRepairAttributes then
+                    vdESPState.applyGameRepairAttributes(myChar, reqId, true)
+                end
+                -- Make sure the repair animation (and therefore its "spark" -> RepairVFX
+                -- progress signal) keeps running.
+                exStartRepairAnimation(pt)
+                -- Great skillcheck bonus (+1% progression) - the same payload the game
+                -- sends when a skillcheck is passed with a Great result.
+                if remotes.Generator:FindFirstChild("SkillCheckResultEvent") then
+                    local sendGenModel = resolveGeneratorInstance(pt, genModel)
+                    pcall(function()
+                        remotes.Generator.SkillCheckResultEvent:FireServer(
+                            "success",
+                            1,
+                            sendGenModel,
+                            pt,
+                            reqId,
+                            { myChar.Name }
+                        )
+                    end)
+                end
+            end
+
+            -- Progress heartbeat: the repair animation's "spark" marker fires
+            -- `RepairVFX:FireServer()` (game dump v2.lua:76336-76339) - that fire is what
+            -- the server converts into generator progress.
+            if (tick() - lastVFX) >= 0.5 then
+                lastVFX = tick()
+                pcall(function()
+                    if remotes.Generator:FindFirstChild("RepairVFX") then
+                        remotes.Generator.RepairVFX:FireServer()
+                    end
+                end)
+            end
+
+            task.wait(0.05)
+        end
+
+        -- 4) Release the session (always - the game does the same when the repair ends).
+        pcall(function()
+            remotes.Generator.RepairEvent:FireServer(pt, false, nil, reqId, myChar)
+        end)
+        if vdESPState.applyGameRepairAttributes then
+            vdESPState.applyGameRepairAttributes(myChar, nil, false)
+        else
+            pcall(function() myChar:SetAttribute("isRepairing", false) end)
+        end
+        exStopRepairAnimation()
+        exSetDoingActionTag(false)
+        pcall(function()
+            if myHrp then myHrp.Anchored = false end
+        end)
+        ghostEXSurfaceMode = false
+        ghostEXSurfacePos = nil
+        vdESPState.ghostEXSurfaceMode = false
+        ghostEXHoldPos = nil
+        return result
+    end
+
     local initialChar = player.Character
     local initialHrp = initialChar and initialChar:FindFirstChild("HumanoidRootPart")
     if not ghostEXOriginalCFrame and initialHrp then
@@ -7339,6 +7699,12 @@ local function startGhostRepairEXThread()
         end
 
         local desiredPos = (pt and pt.Parent) and computeTrueUndergroundGenPos(pt, currentGhostEXModel) or ghostEXHoldPos
+        -- SURFACE REPAIR MODE (v1.49): the character must stay ON the repair point while the
+        -- EX repairs in the open - pulling it underground here would make the server reject
+        -- the repair session (the character would no longer be at the repair point).
+        if ghostEXSurfaceMode and ghostEXSurfacePos then
+            desiredPos = ghostEXSurfacePos
+        end
         if not desiredPos then
             return false
         end
@@ -7360,7 +7726,30 @@ local function startGhostRepairEXThread()
         end
 
         if vdESPState.setMovementBypass then
-            vdESPState.setMovementBypass(c, true)
+            if not (ghostEXSurfaceMode and ghostEXSurfacePos) then
+                vdESPState.setMovementBypass(c, true)
+            end
+        end
+
+        -- SURFACE REPAIR MODE (v1.49): stay anchored ON the repair point (exactly the
+        -- position the game's own repair uses, game dump v2.lua:73120) and keep the body
+        -- solid, so the repair is accepted by the server and the Killer can still reach
+        -- us - this is a normal-looking repair instead of hiding under the floor.
+        if ghostEXSurfaceMode and ghostEXSurfacePos then
+            -- (No per-frame GetDescendants sweep here: the collisions were restored once
+            -- when the surface repair started - this hook only has to hold the position.)
+            local sDist = (hrp.Position - desiredPos).Magnitude
+            if sDist > 0.35 then
+                pcall(function()
+                    hrp.CFrame = CFrame.new(desiredPos)
+                end)
+            end
+            pcall(function()
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                if not hrp.Anchored then hrp.Anchored = true end
+            end)
+            return true
         end
 
         local tol = maxDistTolerance or 0.25
@@ -7443,34 +7832,6 @@ local function startGhostRepairEXThread()
         local currentSlotIdx = 1
         local repairFailCount = 0
         local teleportFailCount = 0
-
-        local function isYieldingHoldOnly()
-            if not vdESPState then return false end
-            return (vdESPState.fleeKnockEXEnabled and vdESPState.fleeKnockEXBlocking)
-                or (vdESPState.autoFleeEnabled and (vdESPState.autoFleeBlocking or vdESPState.autoFleeHoldPos ~= nil))
-                or (vdESPState.rescueEXEnabled and (vdESPState.rescueEXWantsPriority or (not vdESPState.rescueEXPaused and vdESPState.rescueEXHoldPos ~= nil)))
-                or ((vdESPState.autoLeverEXEnabled or vdESPState.autoExitEXEnabled) and (vdESPState.autoLeverEXWantsPriority or (not vdESPState.autoLeverEXPaused and vdESPState.autoLeverEXHoldPos ~= nil)))
-        end
-
-        local function isBlockedByStandaloneAutoFlee(pt, myHrpRef, extraMargin)
-            if isYieldingHoldOnly() then return true end
-            if not vdESPState then return false end
-            if vdESPState.autoFleeEnabled and vdESPState.autoFleePauseUntil and tick() < vdESPState.autoFleePauseUntil then
-                return true
-            end
-            local safeDist = (tonumber(vdESPState.autoFleeDistance) or 100) + (extraMargin or 0)
-            local killer = getKiller and getKiller()
-            local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if kHrp then
-                if pt and pt.Parent and (kHrp.Position - pt.Position).Magnitude <= safeDist then
-                    return true
-                end
-                if myHrpRef and myHrpRef.Parent and (kHrp.Position - myHrpRef.Position).Magnitude <= (tonumber(vdESPState.autoFleeDistance) or 100) then
-                    return true
-                end
-            end
-            return false
-        end
 
         while checkEXActive() do
             local iterOk = pcall(function()
@@ -7556,6 +7917,67 @@ local function startGhostRepairEXThread()
 
                 if not ghostEXOriginalCFrame then
                     ghostEXOriginalCFrame = myHrp.CFrame
+                end
+
+                -- ============================================================
+                -- SURFACE REPAIR (v1.49) - "auto fix generator" actually fixes.
+                -- While the Killer is far away the generator is repaired in the OPEN,
+                -- exactly the way a normal player repairs it (standing on the repair
+                -- point). Only when the Killer comes close does the EX dive underground.
+                -- Before v1.49 the EX buried the character FIRST and tried to repair from
+                -- under the floor - the server rejected every session (the character was
+                -- not at the repair point), so the player only ever saw the character
+                -- disappear underground while the generator stayed at 0%.
+                -- ============================================================
+                if vdESPState.exSurfaceRepairEnabled ~= false and not vdESPState.ghostEXPaused then
+                    local surfPt = currentGhostEXPoint
+                    local surfModel = currentGhostEXModel
+                    if not surfPt or not surfPt.Parent then
+                        -- Nothing locked yet -> look at the nearest unfinished generator.
+                        local peekPt, peekModel = findNearestGeneratorSlotsEX()
+                        surfPt = peekPt
+                        surfModel = peekModel
+                    end
+                    if surfPt and surfPt.Parent then
+                        local killDist = tonumber(vdESPState.exSurfaceKillDistance) or 60
+                        if exKillerDistanceTo(surfPt.Position) > killDist then
+                            local remotesSurf = getVDRemotes()
+                            local _, surfProg = isGeneratorCompleted(surfPt)
+                            WindUI:Notify({
+                                Title = "🟣 Ghost Gen EX",
+                                Content = string.format("🔧 Repairing on the surface [%.0f%%] (Killer is far away)", tonumber(surfProg) or 0),
+                                Duration = 2
+                            })
+                            local surfRes = exRunSurfaceRepair(myChar, myHrp, surfPt, surfModel, remotesSurf, killDist)
+                            if surfRes == "done" then
+                                -- The generator reached 100% -> release it and pick the next one.
+                                completedGenerators[surfPt] = true
+                                if surfModel then
+                                    completedGenerators[surfModel] = true
+                                end
+                                clearGhostEXGenMarker()
+                                currentGhostEXPoint = nil
+                                currentGhostEXModel = nil
+                                currentGenSlots = nil
+                                ghostEXHoldPos = nil
+                                ghostEXActiveDepth = nil
+                                ghostEXCurrentFloorY = nil
+                                ghostEXRetryDepthStep = 0
+                                exResetDepth()
+                                repairFailCount = 0
+                                teleportFailCount = 0
+                                WindUI:Notify({
+                                    Title = "🟣 Ghost Gen EX",
+                                    Content = "✅ Generator repaired (surface). Picking next nearest...",
+                                    Duration = 2
+                                })
+                                task.wait(0.15)
+                                return
+                            end
+                            -- "interrupted" -> the Killer is close: fall through to the
+                            -- underground lock (the character hides again).
+                        end
+                    end
                 end
 
                 -- Pick nearest unfinished generator only when not already locked onto one
@@ -8136,7 +8558,7 @@ end
 
 vdESPState.ghostRepairEXToggle = V_SurvivorEXSection:Toggle({
     Title = "Underground Repair Generator EX",
-    Description = "0.0001s floor-buried lock, micro-burst transit, purple target & 2s reset after 2 fails",
+    Description = "Fixes generators in the open while the Killer is far, dives underground when the Killer closes in, purple target & 2s reset after 2 fails",
     Default = false,
     Callback = function(v)
         ghostRepairEXEnabled = v
@@ -8178,6 +8600,41 @@ vdESPState.exSurfaceBurstToggle = V_SurvivorEXSection:Toggle({
 -- WindUI never runs the Callback at creation -> seed the flag explicitly.
 vdESPState.exSurfaceBurstEnabled = true
 vdESPState.exSurfaceBurstSeconds = 25
+
+-- SURFACE REPAIR (v1.49) - the fix for "the EX only goes underground and never repairs
+-- the generator".
+--
+-- The server validates a repair against the REAL character position: the repair is only
+-- accepted while the character stands on the repair point (the game's own repair
+-- position, game dump v2.lua:73120) and the game's controller force-stops it beyond
+-- GENERATOR_DETECTION_RADIUS + 1 studs (dump 70752 / 72904).
+-- With this switch ON the EX repairs the generator IN THE OPEN while the Killer is far
+-- away and only dives underground when the Killer actually approaches.
+vdESPState.exSurfaceRepairEnabled = true
+vdESPState.exSurfaceKillDistance = 60
+vdESPState.exSurfaceRepairSeconds = 150
+vdESPState.exSurfaceStallSeconds = 14
+vdESPState.exSurfaceRepairToggle = V_SurvivorEXSection:Toggle({
+    Title = "EX Repair On Surface",
+    Description = "Repair generators in the open while the Killer is far away (dives underground only when the Killer closes in)",
+    Default = true,
+    Callback = function(v)
+        vdESPState.exSurfaceRepairEnabled = (v == true)
+    end
+})
+V_SurvivorEXSection:Slider({
+    Title = "EX Killer Safe Distance",
+    Description = "Killer distance (studs) at which the EX stops the surface repair and hides underground (5 - 300, default 60)",
+    Step = 1,
+    Value = {
+        Min = 5,
+        Max = 300,
+        Default = 60,
+    },
+    Callback = function(val)
+        vdESPState.exSurfaceKillDistance = tonumber(val) or 60
+    end
+})
 end)
 
 -- ============================================================
