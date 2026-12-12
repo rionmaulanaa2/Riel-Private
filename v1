@@ -1850,7 +1850,11 @@ local V_ServerRemotesSection = nil
 local V_KillerSection = nil
 
 -- Shared Cross-Block Entity Detection, Roles & Navigation State
-local trackedSurvivors = {}
+-- v1.50: weak keys. The table is keyed by CHARACTER, so a strong table kept the
+-- characters of every finished match alive for the rest of the session (one player
+-- model + its highlights per match). The entries are pruned when the ESP runs, but
+-- while the ESP is off nothing pruned them.
+local trackedSurvivors = setmetatable({}, { __mode = "k" })
 -- v1.50: forward declaration. The "completed generators" blacklist used to be declared
 -- far below the match/character reset handler, so the handler could NOT clear it. The
 -- table therefore kept a strong reference to every generator instance of every
