@@ -1,15 +1,38 @@
 -- ============================================================
 -- RIEL PRIVATE: OFFICIALLY RESTORED WINDUI ARCHITECTURE (MONTH 10)
--- Version: 1.49
+-- Version: 1.50
 -- 100% Pure Lua 5.1 & Delta Executor Android Compatibility
 -- ============================================================
 
-local RIEL_VERSION = "1.49"
+local RIEL_VERSION = "1.50"
 
 print("==================================================")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Initializing Script on Delta Executor...")
 print("🛡️ [Riel Private v" .. RIEL_VERSION .. "] Place ID: " .. tostring(game.PlaceId))
 print("==================================================")
+
+-- ============================================================
+-- RE-RUN GUARD (v1.50)
+-- ============================================================
+-- Executing this script a second time (a very common habit in executors) used to stack
+-- a COMPLETE second copy on top of the first one:
+--   * `hookmetamethod(game, "__namecall", ...)` and `hookfunction(<remote>.FireServer, ...)`
+--     were installed again -> every remote fire of the whole game went through TWO
+--     interceptors, then THREE, then FOUR ... (each pass also resolves the generator
+--     instance, which used to rebuild the whole getnilinstances() list).
+--   * every RenderStepped / Stepped / Heartbeat connection was connected again.
+--   * every worker thread was started again.
+-- The cost therefore grew with EVERY execution of the script and the client became
+-- slower and slower until it crashed. The previous copy is shut down first.
+if getgenv then
+    local gv = getgenv()
+    if gv.__RIEL_PREVIOUS_RUN then
+        pcall(function() gv.__RIEL_PREVIOUS_RUN() end)
+    end
+    gv.__RIEL_PREVIOUS_RUN = nil
+    gv.__RIEL_ACTIVE = true
+end
+_G.__RIEL_ACTIVE = true
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
@@ -161,6 +184,11 @@ stopScript = function()
 
     print("[Riel Private] Stopping all automations and closing UI...")
 
+    -- v1.50: this copy is no longer the "current" one.
+    pcall(function()
+        if getgenv then getgenv().__RIEL_PREVIOUS_RUN = nil end
+    end)
+
     -- 1. Disable all automation toggles
     autoRepairEnabled = false
     autoSkillCheckEnabled = false
@@ -233,6 +261,17 @@ stopScript = function()
     end
 
     -- 5. Clean up ESP visuals
+    -- v1.50: the three calls below were DEAD CODE. `cleanKillerESP`, `cleanGenESP` and
+    -- `cleanSurvivorESP` are declared as LOCALS inside the Violence District module,
+    -- which is a separate scope - so from the base script they resolved to (always nil)
+    -- GLOBALS and nothing was ever cleaned. The real cleanup now goes through the
+    -- module's shutdown bridge, which also sweeps the leftovers of the previous map
+    -- out of the workspace.
+    pcall(function()
+        if _G.RielShutdownVD then
+            _G.RielShutdownVD()
+        end
+    end)
     if cleanKillerESP then pcall(cleanKillerESP) end
     if cleanGenESP then pcall(cleanGenESP) end
     if cleanSurvivorESP then pcall(cleanSurvivorESP) end
@@ -1812,6 +1851,39 @@ local V_KillerSection = nil
 
 -- Shared Cross-Block Entity Detection, Roles & Navigation State
 local trackedSurvivors = {}
+-- v1.50: forward declaration. The "completed generators" blacklist used to be declared
+-- far below the match/character reset handler, so the handler could NOT clear it. The
+-- table therefore kept a strong reference to every generator instance of every
+-- finished match (the map is rebuilt every match) - one leaked map per match.
+local completedGenerators = {}
+-- v1.50: "who owns the repair session right now".
+-- The three repair features (plain "Auto Repair Generator", "Underground Ghost Repair"
+-- and "Underground Repair Generator EX") all drive the SAME character. When two of them
+-- ran at the same time they fought over the character: each one teleported the
+-- character to ITS generator several times per second, each one fired its own
+-- RepairEvent and each one toggled the HRP's Anchored flag. The server threw both
+-- sessions away, the character jittered between two generators and the client burned
+-- ~8 position writes + 4 remote fires per second for nothing (this is the "heavy loop"
+-- that made the client crawl and eventually crash).
+-- Exactly ONE repair feature may own the character at a time. The token expires on
+-- its own, so a feature that dies without releasing it can never block the others.
+local repairOwnerToken = nil
+local repairOwnerExpiry = 0
+local function claimRepairOwner(owner, ttl)
+    local now = tick()
+    if repairOwnerToken and repairOwnerToken ~= owner and now < repairOwnerExpiry then
+        return false
+    end
+    repairOwnerToken = owner
+    repairOwnerExpiry = now + (ttl or 2.5)
+    return true
+end
+local function releaseRepairOwner(owner)
+    if repairOwnerToken == owner then
+        repairOwnerToken = nil
+        repairOwnerExpiry = 0
+    end
+end
 local isEntityInLobbyOrSpectating = nil
 local isCharacterKnocked = nil
 local isCharacterHooked = nil
@@ -3986,15 +4058,44 @@ local function unlockCameraAndMovement()
 end
 vdESPState.unlockCameraAndMovement = unlockCameraAndMovement
 
-local function cleanAllESPs()
+local function cleanAllESPs(sweepWorkspace)
     if cleanKillerESP then pcall(cleanKillerESP, false) end
     if cleanSurvivorESP then pcall(cleanSurvivorESP, false) end
     if cleanGenESP then pcall(cleanGenESP) end
     if vdESPState and vdESPState.cleanHookESP then pcall(vdESPState.cleanHookESP, false) end
+    -- v1.50 (LEAK FIX): the tracked objects are only the ones this script still knows
+    -- about. A highlight / billboard that was parented to a character or a part of a
+    -- PREVIOUS map is not in any list anymore - it stays in the workspace for the rest
+    -- of the session. The map is rebuilt every match, so those orphans accumulated one
+    -- full set per match and the client slowly ran out of memory (the crash the user
+    -- saw after a few matches). The sweep removes every leftover ESP visual.
+    if sweepWorkspace then
+        pcall(function()
+            for _, inst in ipairs(workspace:GetDescendants()) do
+                local n = inst.Name
+                if n == "GenESPHighlight" or n == "GenESPBillboard" or n == "SurvivorESPHighlight"
+                    or n == "SurvivorESPBillboard" or n == "KillerESPHighlight" or n == "KillerESPBillboard"
+                    or n == "HookESPHighlight" or n == "HookESPBillboard" then
+                    pcall(function() inst:Destroy() end)
+                end
+            end
+        end)
+    end
 end
 
 local function onMatchOrCharacterReset()
-    cleanAllESPs()
+    -- v1.50: sweep the workspace as well - the tracked lists only know the objects this
+    -- script still owns, the leftovers of the previous map were never removed.
+    cleanAllESPs(true)
+    -- Drop the stale generator blacklist (it held the previous match's instances).
+    completedGenerators = {}
+    -- Drop the repair ownership so the next match starts from a clean state.
+    repairOwnerToken = nil
+    repairOwnerExpiry = 0
+    -- Release every self-driven repair animation track (Animation included).
+    if vdESPState.stopAllRepairAnimations then
+        pcall(function() vdESPState.stopAllRepairAnimations() end)
+    end
     currentKillerTarget = nil
     currentRepairPoint = nil
     currentGhostEXPoint = nil
@@ -5096,7 +5197,11 @@ vdESPState.genToggle = V_ESPSection:Toggle({
         end
 
         task.spawn(function()
-            while genESPEnabled do
+            -- v1.50: the worker is bound to the script lifetime. Without this the old
+            -- worker survived the script shutdown (it only stopped when the user
+            -- toggled the switch OFF), so every script load left another worker
+            -- running and every generator got TWO highlight/billboard pairs.
+            while genESPEnabled and scriptRunning do
                 cleanGenESP()
                 if vdESPState and ((vdESPState.isLocalLobbyOrEnded and vdESPState.isLocalLobbyOrEnded()) or (vdESPState.isMatchLoadingOrIntro and vdESPState.isMatchLoadingOrIntro())) then
                     task.wait(0.8)
@@ -5704,8 +5809,33 @@ end
 -- ============================================================
 do
     local removeWallsEnabled = false
-    local removedWallParts = {}
+    -- v1.50 (LEAK FIX): weak keys + explicit pruning. The table used to hold a STRONG
+    -- reference to every wall of every streamed-in map and the entries were never
+    -- removed while the feature stayed on -> one whole (previous) map stayed in memory
+    -- per match until the client ran out of memory. Weak keys let the dead parts go,
+    -- the prune removes them immediately instead of waiting for the garbage collector.
+    local removedWallParts = setmetatable({}, { __mode = "k" })
     local wallStreamConn = nil
+    local lastWallPruneTick = 0
+
+    -- Drops the bookkeeping of parts that are no longer in the workspace (old map).
+    local function pruneRemovedWallParts(force)
+        local now = tick()
+        if not force and (now - (lastWallPruneTick or 0)) < 3.0 then return end
+        lastWallPruneTick = now
+        local dead = nil
+        for part in pairs(removedWallParts) do
+            if not part or not part.Parent then
+                dead = dead or {}
+                dead[#dead + 1] = part
+            end
+        end
+        if dead then
+            for _, part in ipairs(dead) do
+                removedWallParts[part] = nil
+            end
+        end
+    end
 
     local function isProtectedObject(part)
         if not part:IsA("BasePart") then return true end
@@ -5767,6 +5897,7 @@ do
 
     local function applyWallRemoval(part)
         if not part:IsA("BasePart") then return end
+        pruneRemovedWallParts(false)
         if isProtectedObject(part) then return end
         if not part.CanCollide and part.Transparency >= 0.95 then return end
 
@@ -5818,7 +5949,8 @@ do
                 end)
             end
         end
-        removedWallParts = {}
+        pruneRemovedWallParts(true)
+        removedWallParts = setmetatable({}, { __mode = "k" })
     end
 
     local function executeWallRemoval()
@@ -5876,6 +6008,13 @@ local noSkillCheckEnabled = false
 local hiddenElements = {}
 local skillcheckConn = nil
 local skillcheckManualConn = nil
+-- v1.50: the original implementations are remembered so they can be RESTORED.
+-- `hookmetamethod(game, "__namecall", ...)` and `hookfunction(<remote>.FireServer, ...)`
+-- replace the function FOREVER - without a restore, the next execution of the script
+-- hooked the ALREADY hooked function and every remote fire of the entire game went
+-- through one more interceptor (and one more generator resolution) per run.
+local vdOriginalNamecall = nil
+local vdHookedFireServers = {}
 local skillcheckHooked = false
 local skillcheckHiderHooked = false
 local skillcheckRemoteHooked = false
@@ -6183,7 +6322,38 @@ local function snapNeedleToGreatZone(needle, targetRot)
 end
 
 -- Helper to resolve the true Generator model instance expected by the server
+-- v1.50 (HEAVY LOOP FIX): `getnilinstances()` materialises a table of EVERY
+-- unparented instance in the game. On a streamed map that is thousands of entries, and
+-- resolveGeneratorInstance() is called several times per second (the repair pulses, the
+-- skillcheck FireServer hooks). The list is therefore cached for a short window and the
+-- resolved generator is memoised per repair point, so the hot path no longer rebuilds
+-- and rescans the whole nil-instance list every call.
+local genResolveMemo = setmetatable({}, { __mode = "k" })
+local genNilListCache = { list = nil, exp = 0 }
+
+local function getCachedNilInstances()
+    local now = tick()
+    if genNilListCache.list and now < genNilListCache.exp then
+        return genNilListCache.list
+    end
+    if typeof(getnilinstances) ~= "function" then return nil end
+    local success, nilList = pcall(getnilinstances)
+    if not success or typeof(nilList) ~= "table" then return nil end
+    genNilListCache.list = nilList
+    genNilListCache.exp = now + 2.0
+    return nilList
+end
+
 local function resolveGeneratorInstance(point, fallbackModel)
+    -- Memoised result (v1.50): a repair point always resolves to the same generator
+    -- model, so the expensive nil-instance scan is only paid once per point.
+    if point and typeof(point) == "Instance" then
+        local memo = genResolveMemo[point]
+        if memo and memo.model and memo.model.Parent and memo.model:IsDescendantOf(workspace)
+            and tick() < memo.exp then
+            return memo.model
+        end
+    end
     -- 1. If point is provided, inspect point's immediate hierarchy
     if point and typeof(point) == "Instance" then
         if point.Parent and point.Parent.Name == "Generator" then
@@ -6213,9 +6383,11 @@ local function resolveGeneratorInstance(point, fallbackModel)
     end
 
     -- 3. Search getnilinstances() if available for an unparented/nil Generator instance
-    if typeof(getnilinstances) == "function" then
-        local success, nilList = pcall(getnilinstances)
-        if success and typeof(nilList) == "table" then
+    -- (v1.50: the list comes from the SHORT-LIVED CACHE - rebuilding it on every call
+    --  was one of the heaviest operations in the whole script.)
+    do
+        local nilList = getCachedNilInstances()
+        if nilList then
             if point and typeof(point) == "Instance" then
                 for _, inst in ipairs(nilList) do
                     if typeof(inst) == "Instance" and inst.Name == "Generator" then
@@ -6248,6 +6420,9 @@ local function resolveGeneratorInstance(point, fallbackModel)
             end
             for _, inst in ipairs(nilList) do
                 if typeof(inst) == "Instance" and inst.Name == "Generator" then
+                    if point and typeof(point) == "Instance" then
+                        genResolveMemo[point] = { model = inst, exp = tick() + 3.0 }
+                    end
                     return inst
                 end
             end
@@ -6467,6 +6642,8 @@ local function hookSkillCheckRemotes()
                 end
                 return oldNamecall(self, ...)
             end))
+            -- v1.50: remember the original so the hook can be RESTORED on shutdown.
+            vdOriginalNamecall = oldNamecall
         end
     end)
 
@@ -6507,6 +6684,7 @@ local function hookSkillCheckRemotes()
                     end
                     return oldFireServer(self, ...)
                 end))
+                vdHookedFireServers[remoteObj] = oldFireServer
             end
             if remotes.Generator and remotes.Generator:FindFirstChild("RepairEvent") then
                 local repRemote = remotes.Generator.RepairEvent
@@ -6522,6 +6700,7 @@ local function hookSkillCheckRemotes()
                     end
                     return oldRepFire(self, ...)
                 end))
+                vdHookedFireServers[repRemote] = oldRepFire
             end
             if remotes.Healing and remotes.Healing:FindFirstChild("SkillCheckResultEvent") then
                 local healRemote = remotes.Healing.SkillCheckResultEvent
@@ -6546,6 +6725,7 @@ local function hookSkillCheckRemotes()
                     end
                     return oldHealFire(self, ...)
                 end))
+                vdHookedFireServers[healRemote] = oldHealFire
             end
         end
     end)
@@ -6913,8 +7093,6 @@ local repairSafeDistance = 25
 local travelMode = "Safe Teleport"
 local safeTeleportStep = 3.5
 local isTraveling = false
-local completedGenerators = {}
-
 -- Resolves the true Generator Model from any point or child part
 local function getGeneratorModel(part)
     if not part then return nil end
@@ -7395,6 +7573,15 @@ startTravelNoClip = function()
     end
     if travelNoClipConn then return end
     travelNoClipConn = RunService.Stepped:Connect(function()
+        -- v1.50: this connection walks the WHOLE character tree and rewrites CanCollide
+        -- on every BasePart EVERY FRAME. If the travel code ever throws between
+        -- startTravelNoClip() and stopTravelNoClip() the connection is leaked and the
+        -- sweep runs forever at 60 Hz - and the character can never collide again
+        -- (it falls through the map). It now stops with the script.
+        if not scriptRunning then
+            if stopTravelNoClip then stopTravelNoClip() end
+            return
+        end
         local c = player.Character
         if c then
             pcall(function()
@@ -7986,6 +8173,11 @@ V_ObjectiveSection:Toggle({
 
                     -- In range: initiate active repair & monitor until finished or interrupted
                     if targetPoint and remotes.Generator and remotes.Generator:FindFirstChild("RepairEvent") and checkRepairActive() then
+                        -- v1.50: only ONE repair feature may drive the character at a time.
+                        if not claimRepairOwner("PLAIN", 2.5) then
+                            task.wait(0.4)
+                            return
+                        end
                         currentRepairPoint = targetPoint
                         local guid = HttpService:GenerateGUID(false)
                         local actualGenModel = resolveGeneratorInstance(targetPoint, getGeneratorModel(targetPoint))
@@ -8007,7 +8199,7 @@ V_ObjectiveSection:Toggle({
                             pcall(function() myChar:SetAttribute("isRepairing", true) end)
                         end
                         if vdESPState.startVDRepairAnimation then
-                            pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                            pcall(function() vdESPState.startVDRepairAnimation(targetPoint, "PLAIN") end)
                         end
                         if vdESPState.setVDDoingActionTag then
                             pcall(function() vdESPState.setVDDoingActionTag(true) end)
@@ -8062,12 +8254,13 @@ V_ObjectiveSection:Toggle({
                             end
 
                             -- Keep repair pulse active + emit the game's progress signals.
+                            claimRepairOwner("PLAIN", 2.5)
                             remotes.Generator.RepairEvent:FireServer(targetPoint, true, nil, guid, myChar)
                             if vdESPState.applyGameRepairAttributes then
                                 vdESPState.applyGameRepairAttributes(myChar, guid, true)
                             end
                             if vdESPState.startVDRepairAnimation then
-                                pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                                pcall(function() vdESPState.startVDRepairAnimation(targetPoint, "PLAIN") end)
                             end
                             -- Progress heartbeat: the repair animation's "spark" marker fires
                             -- `RepairVFX:FireServer()` (dump 76336-76339) - that fire is what
@@ -8100,7 +8293,7 @@ V_ObjectiveSection:Toggle({
                             pcall(function() myChar:SetAttribute("isRepairing", false) end)
                         end
                         if vdESPState.stopVDRepairAnimation then
-                            pcall(function() vdESPState.stopVDRepairAnimation() end)
+                            pcall(function() vdESPState.stopVDRepairAnimation("PLAIN") end)
                         end
                         if vdESPState.setVDDoingActionTag then
                             pcall(function() vdESPState.setVDDoingActionTag(false) end)
@@ -8139,7 +8332,7 @@ local function stopGhostRepair()
     end)
     -- Release the self-driven repair animation + the "doing action" marker.
     if vdESPState.stopVDRepairAnimation then
-        pcall(function() vdESPState.stopVDRepairAnimation() end)
+        pcall(function() vdESPState.stopVDRepairAnimation("GHOST") end)
     end
     if vdESPState.setVDDoingActionTag then
         pcall(function() vdESPState.setVDDoingActionTag(false) end)
@@ -8353,6 +8546,12 @@ local function startGhostRepairThread()
                     ghostOriginalCFrame = myHrp.CFrame
                 end
 
+                -- v1.50: only ONE repair feature may drive the character at a time.
+                if not claimRepairOwner("GHOST", 2.5) then
+                    task.wait(0.5)
+                    return
+                end
+
                 -- Position character under the repair point (bypasses the server's X/Z distance check invisibly)
                 local initDesiredPos = ghostDesiredPos(targetPoint, genModel) or (targetPoint.Position - Vector3.new(0, ghostDepthOffset, 0))
                 local safeUndergroundCFrame = CFrame.new(initDesiredPos)
@@ -8380,7 +8579,7 @@ local function startGhostRepairThread()
                 -- Play the repair animation ourselves + mark the "doing action" state, so the
                 -- server receives the same progress signal the game sends (RepairVFX).
                 if vdESPState.startVDRepairAnimation then
-                    pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                    pcall(function() vdESPState.startVDRepairAnimation(targetPoint, "GHOST") end)
                 end
                 if vdESPState.setVDDoingActionTag then
                     pcall(function() vdESPState.setVDDoingActionTag(true) end)
@@ -8401,7 +8600,7 @@ local function startGhostRepairThread()
                         currentGhostGenPoint = nil
                         currentGhostGenModel = nil
                         if vdESPState.stopVDRepairAnimation then
-                            pcall(function() vdESPState.stopVDRepairAnimation() end)
+                            pcall(function() vdESPState.stopVDRepairAnimation("GHOST") end)
                         end
                         if vdESPState.setVDDoingActionTag then
                             pcall(function() vdESPState.setVDDoingActionTag(false) end)
@@ -8428,8 +8627,10 @@ local function startGhostRepairThread()
                         end
                     end
                     if vdESPState.startVDRepairAnimation then
-                        pcall(function() vdESPState.startVDRepairAnimation(targetPoint) end)
+                        pcall(function() vdESPState.startVDRepairAnimation(targetPoint, "GHOST") end)
                     end
+                    -- v1.50: keep the repair ownership alive for the whole repair.
+                    claimRepairOwner("GHOST", 2.5)
 
                     -- Re-assert the game's repair state protocol: the game's own client clears
                     -- "isRepairing" on the character-local "CheckInterractable" script
@@ -8553,9 +8754,18 @@ local ghostEXActiveDepth = nil
 local ghostEXTransiting = false
 local ghostEXCurrentFloorY = nil
 local ghostEXRetryDepthStep = 0
-local ghostEXRepairTrack = nil
-local ghostEXRepairTrackConn = nil
-local ghostEXRepairAnim = nil
+-- v1.50 (LEAK FIX): the repair animation is now kept in PER-OWNER slots.
+-- Before v1.50 all three repair features (plain "Auto Repair Generator",
+-- "Underground Ghost Repair" and "Underground Repair Generator EX") shared ONE
+-- global track slot. Every switch of repair point STOPPED the previous track but
+-- never DESTROYED its Animation - and a Roblox AnimationTrack is only released
+-- when its Animation instance is destroyed. The features alternate between
+-- different generators roughly once per second, so the Animator accumulated one
+-- dead Animation + AnimationTrack per switch: thousands of them over a session,
+-- growing with every match until the client froze / crashed.
+-- Every owner now owns its slot and a slot is released COMPLETELY
+-- (conn disconnected + track stopped + Animation destroyed) before it is reused.
+local repairAnimSlots = {}
 local ghostEXVFXHeartbeat = 0
 local ghostEXLastVFXFire = 0
 -- SURFACE REPAIR MODE (v1.49)
@@ -8621,10 +8831,11 @@ end
 -- died after the first spark and the generator stayed at 0% while the character sat
 -- under the floor ("stays underground, generator never repaired").
 -- Only OUR OWN track counts now: it is the one that keeps producing sparks.
-local function exRepairAnimAlreadyPlaying(animId)
+local function exRepairAnimAlreadyPlaying(animId, owner)
     if not animId then return false end
-    if ghostEXRepairTrack and ghostEXRepairTrack.IsPlaying then
-        local ownAnim = ghostEXRepairTrack.Animation
+    local slot = repairAnimSlots[owner or "shared"]
+    if slot and slot.track and slot.track.IsPlaying then
+        local ownAnim = slot.track.Animation
         if ownAnim and ownAnim.AnimationId == animId then
             return true
         end
@@ -8632,14 +8843,45 @@ local function exRepairAnimAlreadyPlaying(animId)
     return false
 end
 
+-- Returns (and lazily creates) the animation slot of an owner.
+local function exRepairAnimSlot(owner)
+    owner = owner or "shared"
+    local slot = repairAnimSlots[owner]
+    if not slot then
+        slot = { track = nil, conn = nil, anim = nil, animId = nil }
+        repairAnimSlots[owner] = slot
+    end
+    return slot
+end
+
+-- Releases a slot COMPLETELY. Destroying the Animation is what actually frees the
+-- AnimationTrack inside the Animator - stopping the track alone leaves it behind.
+local function exReleaseRepairAnimSlot(slot)
+    if not slot then return end
+    pcall(function()
+        if slot.conn then slot.conn:Disconnect() end
+    end)
+    slot.conn = nil
+    pcall(function()
+        if slot.track then slot.track:Stop() end
+    end)
+    slot.track = nil
+    pcall(function()
+        if slot.anim then slot.anim:Destroy() end
+    end)
+    slot.anim = nil
+    slot.animId = nil
+end
+
 -- Plays the repair animation ourselves and mirrors the game's "spark" -> RepairVFX chain.
-local function exStartRepairAnimation(pt, force)
+local function exStartRepairAnimation(pt, force, owner)
+    owner = owner or "shared"
     local animId = exRepairAnimIdFor(pt)
     if not animId then return false end
     -- Our own looping track is already running for this repair point -> KEEP it. The track
     -- must never be restarted, otherwise the "spark" marker (which fires at a fixed moment
     -- inside the animation) would never be reached and the progress signal would die.
-    if not force and exRepairAnimAlreadyPlaying(animId) then return true end
+    if not force and exRepairAnimAlreadyPlaying(animId, owner) then return true end
     local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
     local animator = hum:FindFirstChildOfClass("Animator")
@@ -8651,14 +8893,10 @@ local function exStartRepairAnimation(pt, force)
     end
     if not animator then return false end
     pcall(function()
-        if ghostEXRepairTrack then
-            ghostEXRepairTrack:Stop()
-            ghostEXRepairTrack = nil
-        end
-        if ghostEXRepairTrackConn then
-            pcall(function() ghostEXRepairTrackConn:Disconnect() end)
-            ghostEXRepairTrackConn = nil
-        end
+        local slot = exRepairAnimSlot(owner)
+        -- Release the previous track COMPLETELY (Animation included) so the Animator
+        -- never keeps a dead AnimationTrack alive.
+        exReleaseRepairAnimSlot(slot)
         -- The Animation object must stay alive for the lifetime of the track, otherwise
         -- `track.Animation` becomes nil and the "already playing" check breaks.
         local anim = Instance.new("Animation")
@@ -8667,12 +8905,13 @@ local function exStartRepairAnimation(pt, force)
         track.Looped = true
         track.Priority = Enum.AnimationPriority.Action2
         track:Play(0.2)
-        ghostEXRepairTrack = track
-        ghostEXRepairAnim = anim
+        slot.track = track
+        slot.anim = anim
+        slot.animId = animId
         -- The game's own spark marker (dump 76336-76339): the server turns this fire into
         -- generator progress. Roblox raises an error for a missing marker, so it is guarded.
         pcall(function()
-            ghostEXRepairTrackConn = track:GetMarkerReachedSignal("spark"):Connect(function()
+            slot.conn = track:GetMarkerReachedSignal("spark"):Connect(function()
                 local remotes = getVDRemotes()
                 if remotes.Generator and remotes.Generator:FindFirstChild("RepairVFX") then
                     pcall(function() remotes.Generator.RepairVFX:FireServer() end)
@@ -8683,25 +8922,16 @@ local function exStartRepairAnimation(pt, force)
     return true
 end
 
-local function exStopRepairAnimation()
-    pcall(function()
-        if ghostEXRepairTrackConn then
-            ghostEXRepairTrackConn:Disconnect()
-            ghostEXRepairTrackConn = nil
-        end
-    end)
-    pcall(function()
-        if ghostEXRepairTrack then
-            ghostEXRepairTrack:Stop()
-            ghostEXRepairTrack = nil
-        end
-    end)
-    pcall(function()
-        if ghostEXRepairAnim then
-            ghostEXRepairAnim:Destroy()
-            ghostEXRepairAnim = nil
-        end
-    end)
+local function exStopRepairAnimation(owner)
+    exReleaseRepairAnimSlot(repairAnimSlots[owner or "shared"])
+end
+
+-- Releases EVERY repair animation slot (used on shutdown / match reset).
+local function exStopAllRepairAnimations()
+    for _, slot in pairs(repairAnimSlots) do
+        exReleaseRepairAnimSlot(slot)
+    end
+    repairAnimSlots = {}
 end
 
 -- The "doing action" tag is what the game puts on the HumanoidRootPart while a survivor
@@ -8724,8 +8954,9 @@ end
 
 -- Shared with the non-EX "Underground Ghost Repair" so both repair paths emit the very
 -- same progress signal the game emits (repair animation + "spark" -> RepairVFX).
-vdESPState.startVDRepairAnimation = function(pt) return exStartRepairAnimation(pt) end
-vdESPState.stopVDRepairAnimation = function() exStopRepairAnimation() end
+vdESPState.startVDRepairAnimation = function(pt, owner) return exStartRepairAnimation(pt, false, owner) end
+vdESPState.stopVDRepairAnimation = function(owner) exStopRepairAnimation(owner) end
+vdESPState.stopAllRepairAnimations = function() exStopAllRepairAnimations() end
 vdESPState.setVDDoingActionTag = function(active) exSetDoingActionTag(active) end
 
 -- ADAPTIVE REPAIR DEPTH LADDER (studs BELOW the tagged "GeneratorPoint")
@@ -9033,7 +9264,7 @@ stopGhostRepairEX = function()
     end)
     clearGhostEXGenMarker()
     -- Stop the self-driven repair animation and clear the "doing action" marker again.
-    pcall(function() exStopRepairAnimation() end)
+    pcall(function() exStopRepairAnimation("EX") end)
     pcall(function() exSetDoingActionTag(false) end)
     pcall(function()
         local myChar = player.Character
@@ -9137,6 +9368,9 @@ local function startGhostRepairEXThread()
     -- instead of the character staying buried under it forever.
     local function exRepairBurst(myChar, myHrp, pt, remotes, timeoutSec)
         if not myChar or not myHrp or not pt or not pt.Parent then return false end
+        if not claimRepairOwner("EX", 2.5) then
+            return false
+        end
         if not remotes or not remotes.Generator or not remotes.Generator:FindFirstChild("RepairEvent") then
             return false
         end
@@ -9160,7 +9394,7 @@ local function startGhostRepairEXThread()
             pcall(function() myChar:SetAttribute("isRepairing", true) end)
         end
         exSetDoingActionTag(true)
-        exStartRepairAnimation(pt)
+        exStartRepairAnimation(pt, false, "EX")
         local lastProg = -1
         local progressed = false
         while tick() < deadline do
@@ -9194,6 +9428,7 @@ local function startGhostRepairEXThread()
                     remotes.Generator.RepairVFX:FireServer()
                 end
             end)
+            claimRepairOwner("EX", 2.5)
             task.wait(0.1)
         end
         pcall(function()
@@ -9201,7 +9436,8 @@ local function startGhostRepairEXThread()
                 myHrp.Anchored = false
             end
         end)
-        exStopRepairAnimation()
+        releaseRepairOwner("EX")
+        exStopRepairAnimation("EX")
         exSetDoingActionTag(false)
         return progressed
     end
@@ -9232,6 +9468,12 @@ local function startGhostRepairEXThread()
     -- interrupt -> the caller falls back to the underground path) or "failed".
     local function exRunSurfaceRepair(myChar, myHrp, pt, genModel, remotes, killDist)
         if not myChar or not myHrp or not pt or not pt.Parent then return "failed" end
+        -- v1.50: only ONE repair feature may drive the character at a time (the plain
+        -- "Auto Repair Generator" is often enabled as well and both used to teleport
+        -- the character between two generators and fire two repair sessions).
+        if not claimRepairOwner("EX", 2.5) then
+            return "interrupted"
+        end
         if not remotes or not remotes.Generator or not remotes.Generator:FindFirstChild("RepairEvent") then
             return "failed"
         end
@@ -9299,7 +9541,7 @@ local function startGhostRepairEXThread()
         pcall(function()
             remotes.Generator.RepairEvent:FireServer(pt, true, nil, reqId, myChar)
         end)
-        exStartRepairAnimation(pt)
+        exStartRepairAnimation(pt, false, "EX")
 
         -- 3) Keep the session alive until the generator is done (or we must run).
         local result = "failed"
@@ -9375,6 +9617,7 @@ local function startGhostRepairEXThread()
 
             if (tick() - lastPulse) >= ghostRepairPulseInterval then
                 lastPulse = tick()
+                claimRepairOwner("EX", 2.5)
                 -- Keep the repair session alive on the server.
                 pcall(function()
                     remotes.Generator.RepairEvent:FireServer(pt, true, nil, reqId, myChar)
@@ -9384,7 +9627,7 @@ local function startGhostRepairEXThread()
                 end
                 -- Make sure the repair animation (and therefore its "spark" -> RepairVFX
                 -- progress signal) keeps running.
-                exStartRepairAnimation(pt)
+                exStartRepairAnimation(pt, false, "EX")
                 -- Great skillcheck bonus (+1% progression) - the same payload the game
                 -- sends when a skillcheck is passed with a Great result.
                 if remotes.Generator:FindFirstChild("SkillCheckResultEvent") then
@@ -9426,7 +9669,7 @@ local function startGhostRepairEXThread()
         else
             pcall(function() myChar:SetAttribute("isRepairing", false) end)
         end
-        exStopRepairAnimation()
+        exStopRepairAnimation("EX")
         exSetDoingActionTag(false)
         pcall(function()
             if myHrp then myHrp.Anchored = false end
@@ -9435,6 +9678,8 @@ local function startGhostRepairEXThread()
         ghostEXSurfacePos = nil
         vdESPState.ghostEXSurfaceMode = false
         ghostEXHoldPos = nil
+        -- v1.50: hand the character back so another repair feature can take over.
+        releaseRepairOwner("EX")
         return result
     end
 
@@ -9976,7 +10221,7 @@ local function startGhostRepairEXThread()
                     -- Play the repair animation ourselves and mirror the game's
                     -- "spark" -> RepairVFX chain (dump 76336-76339): that fire is the
                     -- progress signal the server turns into generator progress.
-                    exStartRepairAnimation(pt)
+                    exStartRepairAnimation(pt, false, "EX")
                     return actualModel
                 end
 
@@ -10292,7 +10537,9 @@ local function startGhostRepairEXThread()
                         end
                         -- Make sure the repair animation is running (the game's controller
                         -- only plays it when the server delivers a matching RepairAnim).
-                        exStartRepairAnimation(targetPoint)
+                        exStartRepairAnimation(targetPoint, false, "EX")
+                        -- v1.50: keep the repair ownership alive for the whole repair.
+                        claimRepairOwner("EX", 2.5)
                         -- PROGRESS HEARTBEAT (game dump v2.lua:76336-76339)
                         -- The repair animation's "spark" marker fires `RepairVFX:FireServer()`.
                         -- That fire is what the server converts into generator progress, so it
@@ -10336,7 +10583,7 @@ local function startGhostRepairEXThread()
                 end
                 -- Release the self-driven repair animation + the "doing action" marker
                 -- whenever the repair of this generator ends.
-                pcall(function() exStopRepairAnimation() end)
+                pcall(function() exStopRepairAnimation("EX") end)
                 pcall(function() exSetDoingActionTag(false) end)
             end)
 
@@ -20251,6 +20498,86 @@ pcall(function()
     end
 end)
 
+-- ============================================================
+-- GLOBAL SHUTDOWN BRIDGE (v1.50)
+-- ============================================================
+-- The base script's "Unload Script & Close UI" button lives OUTSIDE this module, so
+-- it cannot see the module's locals (cleanGenESP, cleanKillerESP, cleanSurvivorESP,
+-- ghostRepairEXEnabled, ...). stopScript() therefore cleaned NOTHING: every highlight,
+-- every billboard and every worker thread survived the unload, and the next script
+-- load stacked ANOTHER copy of all of it on top of the old one. That is how a few
+-- script loads (or a few matches) could exhaust the client's memory.
+-- This bridge gives the base script a single entry point that really cleans up.
+do
+    local function safeDisconnect(conn)
+        if conn then
+            pcall(function() conn:Disconnect() end)
+        end
+    end
+
+    _G.RielShutdownVD = function()
+        -- 1. Switch every visual feature off (their callbacks stop their workers).
+        pcall(function() killerESPEnabled = false end)
+        pcall(function() genESPEnabled = false end)
+        pcall(function() survivorESPEnabled = false end)
+        pcall(function() if vdESPState.hookESPEnabled then vdESPState.hookESPEnabled = false end end)
+        pcall(function() cleanAllESPs(true) end)
+
+        -- 2. Stop the survivor / killer automation.
+        pcall(function()
+            if vdESPState.shutdownAllEXOnMatchEnd then
+                vdESPState.shutdownAllEXOnMatchEnd(nil)
+            end
+        end)
+
+        -- 3. Release the self-driven repair animations (Animation + AnimationTrack).
+        pcall(function()
+            if vdESPState.stopAllRepairAnimations then
+                vdESPState.stopAllRepairAnimations()
+            end
+        end)
+
+        -- 4. Disconnect the module level RunService / event connections.
+        safeDisconnect(skillcheckConn); skillcheckConn = nil
+        safeDisconnect(skillcheckManualConn); skillcheckManualConn = nil
+        safeDisconnect(travelNoClipConn); travelNoClipConn = nil
+        safeDisconnect(ghostEXSteppedConn); ghostEXSteppedConn = nil
+        safeDisconnect(ghostEXHeartbeatConn); ghostEXHeartbeatConn = nil
+        safeDisconnect(aimConn); aimConn = nil
+        safeDisconnect(noClipConn); noClipConn = nil
+        safeDisconnect(killerAimConn); killerAimConn = nil
+
+        -- 5. RESTORE the hooked remotes and the metamethod.
+        -- hookmetamethod / hookfunction replace the function FOREVER. Without the restore
+        -- the next execution of the script hooked the ALREADY hooked function, so every
+        -- remote fire of the ENTIRE game went through one more interceptor (and one more
+        -- generator resolution) per script run.
+        pcall(function()
+            if vdOriginalNamecall and typeof(hookmetamethod) == "function" then
+                hookmetamethod(game, "__namecall", vdOriginalNamecall)
+                vdOriginalNamecall = nil
+            end
+        end)
+        pcall(function()
+            if typeof(hookfunction) == "function" then
+                for remote, original in pairs(vdHookedFireServers) do
+                    if remote and original then
+                        hookfunction(remote.FireServer, original)
+                    end
+                end
+                vdHookedFireServers = {}
+            end
+        end)
+
+        -- 6. Drop the stale per-match caches.
+        pcall(function() completedGenerators = {} end)
+        repairOwnerToken = nil
+        repairOwnerExpiry = 0
+        _G.RielShutdownVD = nil
+    end
+end
+
+
 end
 
 
@@ -20300,5 +20627,17 @@ print("==================================================")
 print("✅ [Riel Private v" .. RIEL_VERSION .. "] All tabs and automations loaded successfully!")
 print("✅ [Riel Private v" .. RIEL_VERSION .. "] UI is active and ready.")
 print("==================================================")
+
+-- v1.50: register the shutdown hook so a SECOND execution of this script stops the
+-- first one cleanly instead of stacking a duplicate copy of every hook, connection
+-- and worker thread on top of it (that duplication is what made the client degrade
+-- until it crashed).
+if getgenv then
+    getgenv().__RIEL_PREVIOUS_RUN = function()
+        pcall(function()
+            if stopScript then stopScript() end
+        end)
+    end
+end
 
 end
