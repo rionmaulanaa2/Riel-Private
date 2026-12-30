@@ -1,0 +1,12 @@
+scratch/
+the dump.lua
+game dump v2.lua
+game dump v3latest.lua
+_backup/
+private_src/
+.riel_key
+dump_game_code.lua
+err.txt
+sigtune
+CODEBASE_REFERENCE.md
+VIOLENCE_DISTRICT_REFERENCE.md
